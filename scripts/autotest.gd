@@ -1673,6 +1673,9 @@ func run() -> void:
 	if OS.get_cmdline_user_args().has("--progress"):
 		progress_test()
 		return
+	if OS.get_cmdline_user_args().has("--feel"):
+		load("res://scripts/feeltest.gd").run(self)
+		return
 	if OS.get_cmdline_user_args().has("--wild"):
 		var wt = load("res://scripts/wildtest.gd").new()
 		wt.main = main
