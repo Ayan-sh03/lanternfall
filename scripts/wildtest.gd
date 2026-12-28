@@ -35,12 +35,25 @@ func until(cond: Callable, sec: float) -> void:
 		await get_tree().process_frame
 
 
-## A direction from Wren with open floor for at least `need` pixels.
+## A direction from Wren with open floor for at least `need` pixels, or the
+## clearest direction available if none reaches that far.
 func open_dir(g, need: float = 70.0) -> Vector2:
+	var pc: Vector2 = g.pcenter()
+	var best := Vector2.RIGHT
+	var best_d := -1.0
 	for cand in [Vector2.RIGHT, Vector2.LEFT, Vector2.DOWN, Vector2.UP]:
-		if g.los(g.pcenter(), g.pcenter() + cand * need) and not g.solid_at(g.ppos + cand * need):
+		var clear := 0.0
+		while clear < need:
+			var step := minf(clear + 6.0, need)
+			if g.solid_at(pc + cand * step) or g.solid_at(g.ppos + cand * step):
+				break
+			clear = step
+		if clear >= need and not g.solid_at(pc):
 			return cand
-	return Vector2.RIGHT
+		if clear > best_d:
+			best_d = clear
+			best = cand
+	return best
 
 
 func clear_foes(g) -> void:

@@ -745,6 +745,9 @@ func teleport(p: Vector2) -> void:
 	pnode.position = p
 	cam.position = p
 	ptile = Vector2i(-1, -1)
+	dash_t = 0.0
+	pvel = Vector2.ZERO
+	pknock = Vector2.ZERO
 
 
 func _stand(s: Sprite2D) -> void:
