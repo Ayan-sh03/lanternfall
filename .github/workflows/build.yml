@@ -1,12 +1,14 @@
-# Builds the Windows .exe and the Android .apk on every push to main, on pull
-# requests, and on demand, each twice: the classic game, which starts in the
-# flat view, and Lanternfall-3D, which starts in the 3D view. (Either switches
-# with F3.) The 3D APK installs alongside the classic one.
+# Verifies pull requests quickly and builds release binaries in parallel.
 #
-# Every build of main is published as a release named v1.0.<run number>, with
-# the .exe and the .apk attached for direct download. Pushing your own tag
-# (v2.0, say) publishes a release under that name instead. Pull requests only
-# produce a downloadable artifact.
+# Pull requests run only the fast `check` job on ubuntu-latest: if the head
+# commit already carries a green `signoff` status from local `gh signoff`, the
+# job finishes in ~1 second of step time; otherwise it restores a tiny cached
+# Linux headless Godot binary and runs all autotests in parallel.
+#
+# Pushes to main, v* tags, and manual runs execute `check`, `build-windows`,
+# and `build-android` concurrently, then publish the release with all four
+# files (Lanternfall.exe, Lanternfall-3D.exe, Lanternfall.apk,
+# Lanternfall-3D.apk).
 #
 # To sign the APK with your own key (so it can update an installed copy), add
 # three repository secrets:
@@ -27,17 +29,113 @@ on:
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GODOT_VERSION: 4.3-stable
 
 jobs:
-  build:
-    name: Windows .exe and Android .apk (classic and 3D)
-    runs-on: windows-latest
-    timeout-minutes: 30
+  check:
+    name: Check (autotests or signoff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: write
-    env:
-      GODOT_VERSION: 4.3-stable
+      contents: read
+      statuses: read
+    steps:
+      - name: Check local signoff status
+        id: signoff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          json=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}/status" 2>/dev/null || echo '{"statuses":[]}')
+          state=$(printf '%s' "$json" | jq -r '[.statuses[] | select(.context == "signoff") | .state][0] // ""')
+          desc=$(printf '%s' "$json" | jq -r '[.statuses[] | select(.context == "signoff") | .description][0] // ""')
+          if [ "$state" = "success" ]; then
+            echo "Commit ${TARGET_SHA} is already signed off locally (${desc}); skipping cloud autotests."
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No green signoff status on ${TARGET_SHA}; running parallel Linux headless autotests."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.signoff.outputs.signed != 'true'
+        uses: actions/checkout@v7
+
+      - name: Restore Linux headless Godot
+        id: godot
+        if: steps.signoff.outputs.signed != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/godot-linux
+          key: godot-${{ env.GODOT_VERSION }}-linux-headless-1
+
+      - name: Download Linux headless Godot
+        if: steps.signoff.outputs.signed != 'true' && steps.godot.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./ci/fetch-godot.ps1 -Version $env:GODOT_VERSION -Dest "$env:RUNNER_TEMP/godot-linux" -Target headless
+
+      - name: Run parallel autotests
+        if: steps.signoff.outputs.signed != 'true'
+        shell: pwsh
+        run: ./ci/build.ps1 -GodotDir "$env:RUNNER_TEMP/godot-linux" -Target none
+
+  build-windows:
+    name: Build Windows .exe (classic & 3D)
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore Godot and Windows export template
+        id: godot
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\godot-windows
+          key: godot-${{ env.GODOT_VERSION }}-windows-only-1
+
+      - name: Download Godot and Windows export template
+        if: steps.godot.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./ci/fetch-godot.ps1 -Version $env:GODOT_VERSION -Dest "$env:RUNNER_TEMP\godot-windows" -Target windows
+
+      - name: Decide the version
+        id: version
+        shell: pwsh
+        run: |
+          $name = "1.0.$env:GITHUB_RUN_NUMBER"
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $name = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          "name=$name" | Out-File -Append $env:GITHUB_OUTPUT
+
+      - name: Export Windows builds
+        shell: pwsh
+        run: >-
+          ./ci/build.ps1 -GodotDir "$env:RUNNER_TEMP\godot-windows" -Target windows -SkipTests
+          -VersionName "${{ steps.version.outputs.name }}" -VersionCode $env:GITHUB_RUN_NUMBER
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Lanternfall-windows
+          path: |
+            build/Lanternfall.exe
+            build/Lanternfall-3D.exe
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android .apk (classic & 3D)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -46,54 +144,87 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Restore Godot and its export templates
+      - name: Restore Godot and Android export templates
         id: godot
         uses: actions/cache@v6
         with:
-          path: ${{ runner.temp }}\godot
-          key: godot-${{ env.GODOT_VERSION }}-windows-android-1
+          path: ${{ runner.temp }}/godot-android
+          key: godot-${{ env.GODOT_VERSION }}-linux-android-1
 
-      - name: Download Godot and its export templates
+      - name: Download Godot and Android export templates
         if: steps.godot.outputs.cache-hit != 'true'
         shell: pwsh
-        run: ./ci/fetch-godot.ps1 -Version $env:GODOT_VERSION -Dest "$env:RUNNER_TEMP\godot"
+        run: ./ci/fetch-godot.ps1 -Version $env:GODOT_VERSION -Dest "$env:RUNNER_TEMP/godot-android" -Target android
 
       - name: Decide the version
         id: version
         shell: pwsh
         run: |
           $name = "1.0.$env:GITHUB_RUN_NUMBER"
-          $tag = ""
           if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $tag = $env:GITHUB_REF_NAME
-            $name = $tag.Substring(1)
-          } elseif ($env:GITHUB_REF -eq "refs/heads/main") {
-            $tag = "v$name"
+            $name = $env:GITHUB_REF_NAME.Substring(1)
           }
-          "name=$name", "tag=$tag" | Out-File -Append $env:GITHUB_OUTPUT
+          "name=$name" | Out-File -Append $env:GITHUB_OUTPUT
 
-      - name: Check and build
+      - name: Export and verify Android builds
         shell: pwsh
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_USER: ${{ secrets.ANDROID_KEYSTORE_USER }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: >-
-          ./ci/build.ps1 -GodotDir "$env:RUNNER_TEMP\godot"
+          ./ci/build.ps1 -GodotDir "$env:RUNNER_TEMP/godot-android" -Target android -SkipTests
           -VersionName "${{ steps.version.outputs.name }}" -VersionCode $env:GITHUB_RUN_NUMBER
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Lanternfall
+          name: Lanternfall-android
           path: |
-            build/Lanternfall.exe
             build/Lanternfall.apk
-            build/Lanternfall-3D.exe
             build/Lanternfall-3D.apk
           if-no-files-found: error
 
+  release:
+    name: Publish release
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [check, build-windows, build-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows builds
+        uses: actions/download-artifact@v8
+        with:
+          name: Lanternfall-windows
+          path: build
+
+      - name: Download Android builds
+        uses: actions/download-artifact@v8
+        with:
+          name: Lanternfall-android
+          path: build
+
+      - name: Verify all four release files
+        run: |
+          set -euo pipefail
+          for f in build/Lanternfall.exe build/Lanternfall-3D.exe build/Lanternfall.apk build/Lanternfall-3D.apk; do
+            test -s "$f"
+          done
+          ls -lh build/
+
+      - name: Decide the release tag
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish the release
-        if: steps.version.outputs.tag != ''
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
