@@ -3,6 +3,7 @@ extends Node
 ## between title, story, play and the endings.
 
 const Art = preload("res://scripts/art.gd")
+const Feel = preload("res://scripts/feel.gd")
 const GameS = preload("res://scripts/game.gd")
 const HudS = preload("res://scripts/hud.gd")
 const Story = preload("res://scripts/story.gd")
@@ -32,7 +33,8 @@ var run_over := false
 var profile := {"max_depth": 1, "endings": [false, false], "sound": true, "haptics": true, "fps": false,
 	"fast": false, "auto_fast": false,
 	# Screen shake: 0 off, 1 low, 2 full (phones start on low; see _ready).
-	"shake": 2,
+	# Flash: 0 off, 1 low, 2 full. Captions: optional on-screen sound cues.
+	"shake": 2, "flash": 2, "captions": false,
 	# What every descent leaves behind: embers to spend in the town, the town's
 	# lit lamps, running tallies for the deeds, deeds done, the best runs, and
 	# whether the lamp's resolve (an optional easing) is accepted.
@@ -201,6 +203,25 @@ func read_save(i: int) -> Dictionary:
 	return {}
 
 
+## Writes text to a temporary file and renames it into place so a crash
+## mid-write cannot leave a half-written save behind.
+func _write_atomic(path: String, text: String) -> void:
+	if Feel.on("atomic_save"):
+		var tmp := path + ".tmp"
+		var tf := FileAccess.open(tmp, FileAccess.WRITE)
+		if tf != null:
+			tf.store_string(text)
+			tf.flush()
+			tf.close()
+			if DirAccess.rename_absolute(ProjectSettings.globalize_path(tmp), ProjectSettings.globalize_path(path)) == OK:
+				return
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp))
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f != null:
+		f.store_string(text)
+		f.close()
+
+
 ## Called by the game at each save point (arriving at a depth, or resting at a lamp).
 func write_save(data: Dictionary) -> void:
 	if profile_dirty:
@@ -210,15 +231,15 @@ func write_save(data: Dictionary) -> void:
 	data["mode"] = mode
 	# A Descent counts its embers from the very top, across closing the app.
 	data["run_embers"] = run_embers
-	var f := FileAccess.open(_slot_path(slot), FileAccess.WRITE)
-	if f != null:
-		f.store_string(JSON.stringify(data))
-		f.close()
+	_write_atomic(_slot_path(slot), JSON.stringify(data))
 
 
 func delete_save(i: int) -> void:
-	if FileAccess.file_exists(_slot_path(i)):
-		DirAccess.remove_absolute(_slot_path(i))
+	var path := _slot_path(i)
+	if FileAccess.file_exists(path):
+		DirAccess.remove_absolute(path)
+	if FileAccess.file_exists(path + ".tmp"):
+		DirAccess.remove_absolute(path + ".tmp")
 
 
 ## The way down a save was made on. Saves from before there was a choice were
@@ -282,11 +303,13 @@ func _load_profile(path: String = "user://profile.json") -> void:
 		var e = data.get("endings", [false, false])
 		if e is Array and e.size() == 2:
 			profile["endings"] = [bool(e[0]), bool(e[1])]
-		for k in ["sound", "haptics", "fps", "fast", "auto_fast", "resolve"]:
+		for k in ["sound", "haptics", "fps", "fast", "auto_fast", "resolve", "captions"]:
 			if data.has(k):
 				profile[k] = bool(data[k])
 		if data.has("shake"):
 			profile["shake"] = clampi(int(data["shake"]), 0, 2)
+		if data.has("flash"):
+			profile["flash"] = clampi(int(data["flash"]), 0, 2)
 		profile["embers"] = maxi(0, int(data.get("embers", 0)))
 		for k in ["town", "feats", "taught", "seen"]:
 			var a = data.get(k, [])
@@ -309,10 +332,7 @@ func _save_profile() -> void:
 	profile_dirty = false
 	if not persist:
 		return
-	var f := FileAccess.open("user://profile.json", FileAccess.WRITE)
-	if f != null:
-		f.store_string(JSON.stringify(profile))
-		f.close()
+	_write_atomic("user://profile.json", JSON.stringify(profile))
 
 
 ## The game reports each depth as it is entered; this unlocks it for depth select.
@@ -563,6 +583,8 @@ func _drop_game() -> void:
 	hud.game = null
 	hud.floats.clear()
 	hud.say_q.clear()
+	hud.sfx_captions.clear()
+	hud.refuse_timers.clear()
 	hud.sub_t = 0.0
 	hud.card_t = 0.0
 

@@ -2,8 +2,12 @@ extends CanvasLayer
 ## Everything drawn over the world: the HUD, dialogue, menus and story cards.
 
 const Art = preload("res://scripts/art.gd")
+const Feel = preload("res://scripts/feel.gd")
 const Story = preload("res://scripts/story.gd")
 const TouchS = preload("res://scripts/touch.gd")
+
+## Modals navigated with keyboard arrows or WASD when menu_nav is enabled.
+const NAV_MODALS := ["title", "pause", "options", "depths", "town", "deeds", "death"]
 
 const C_PARCH := Color(0.93, 0.87, 0.72)
 const C_EMBER := Color(1.0, 0.72, 0.35)
@@ -66,6 +70,35 @@ var hurt_wash := 0.0
 ## A brief white flash over the whole picture, for the heaviest blows.
 var flash_w := 0.0
 var flash_rect: ColorRect
+## Recent full-screen flash times, keeping rapid bursts within safe bounds.
+var _flash_ts: Array[float] = []
+## Delayed trailing segments for bars that drain twice (oil, Warden, nemesis).
+var oil_trail := 1.0
+var oil_trail_wait := 0.0
+var oil_last_k := 1.0
+var boss_trail := 1.0
+var boss_trail_wait := 0.0
+var boss_last_fr := 1.0
+var nem_trails: Dictionary = {}
+var _trail_game: Object = null
+var _boss_trail_id := 0
+## Remaining jolt timers for power slots that refused an input.
+var refuse_timers := {}
+var refuse_count := 0
+var last_refuse_id := ""
+## Optional directional captions for off-screen or notable sound cues.
+var sfx_captions: Array = []
+## Keyboard navigation state for modal buttons and hold-to-skip for story cards.
+var nav_btns: Array[Button] = []
+var nav_idx := 0
+var nav_dir := Vector2i.ZERO
+var nav_key := 0
+var nav_rep_t := 0.0
+var nav_hl: Control = null
+var nav_used := false
+var skip_held := false
+var skip_t := 0.0
+var skip_bar: Control = null
 var floats: Array = []
 var say_q: Array = []
 var sub_t := 0.0
@@ -394,6 +427,7 @@ func _frame_sb(id: String, pad: int) -> StyleBoxTexture:
 func _btn(text: String, cb: Callable, w: float = 380.0) -> Button:
 	var b := Button.new()
 	b.text = text
+	b.focus_mode = Control.FOCUS_NONE
 	b.custom_minimum_size = Vector2(w, 54)
 	b.add_theme_font_override("font", font)
 	b.add_theme_font_size_override("font_size", 30)
@@ -461,6 +495,15 @@ func _close_modal() -> void:
 	typing = false
 	modal = ""
 	auto_t = 0.0
+	nav_btns.clear()
+	nav_idx = 0
+	nav_dir = Vector2i.ZERO
+	nav_key = 0
+	nav_rep_t = 0.0
+	nav_hl = null
+	skip_held = false
+	skip_t = 0.0
+	skip_bar = null
 	if game != null:
 		game.input_lock = 0.25
 
@@ -660,7 +703,6 @@ func show_title() -> void:
 	var s := _lbl("A  DESCENT  IN  SEVEN  DEPTHS", 30, C_DIM, font_i)
 	s.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(s)
-	vb.add_child(_spacer(150))
 	var has_save: bool = main.latest_slot() >= 0
 	var items: Array = []
 	if has_save:
@@ -670,13 +712,19 @@ func show_title() -> void:
 		items.append(["Load", main.pick_load])
 	items.append(["Depths", main.pick_depth])
 	items.append(["Town (%d embers)" % int(main.profile["embers"]), show_town])
+	items.append(["Options", show_options])
 	items.append(["Quit", main.quit_game])
+	var tall := items.size() > 6
+	vb.add_child(_spacer(138 if tall else 150))
 	var grid := GridContainer.new()
 	grid.columns = 2
 	grid.add_theme_constant_override("h_separation", 12)
-	grid.add_theme_constant_override("v_separation", 10)
+	grid.add_theme_constant_override("v_separation", 8 if tall else 10)
 	for it in items:
-		grid.add_child(_btn(it[0], it[1], 290.0))
+		var b := _btn(it[0], it[1], 290.0)
+		if tall:
+			b.custom_minimum_size.y = 48
+		grid.add_child(b)
 	var cc := CenterContainer.new()
 	cc.add_child(grid)
 	vb.add_child(cc)
@@ -686,6 +734,25 @@ func show_title() -> void:
 		k.text = "Left thumb moves    Hold STRIKE to fight    Drag off a stone to aim by hand"
 	k.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(k)
+	_nav_setup()
+
+
+## Options reached from the title screen, so sound, shake, flashes and captions
+## can be set before descending.
+func show_options() -> void:
+	var vb := _modal("options", Color.BLACK, "dark")
+	vb.add_theme_constant_override("separation", 12)
+	var tl := _lbl("OPTIONS", 56, C_EMBER, _spaced(font_t, 6), 8)
+	tl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(tl)
+	vb.add_child(_wrapped("Saved to your profile at once, and shared across every slot.", 20, C_DIM, 820.0))
+	vb.add_child(_spacer(6))
+	vb.add_child(_options_row())
+	vb.add_child(_spacer(10))
+	var bc := CenterContainer.new()
+	bc.add_child(_btn("Back", show_title, 260.0))
+	vb.add_child(bc)
+	_nav_setup()
 
 
 ## Pick a depth to start from. Depths unlock the first time they are reached.
@@ -718,6 +785,7 @@ func show_depths(unlocked: int, cb: Callable, back: Callable) -> void:
 	var bc := CenterContainer.new()
 	bc.add_child(_btn("Back", back, 240.0))
 	vb.add_child(bc)
+	_nav_setup()
 
 
 func _draw_backdrop(c: Control, kind: String) -> void:
@@ -806,11 +874,36 @@ func show_cards(cards: Array, cb: Callable) -> void:
 	type_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	type_lbl.add_theme_constant_override("line_spacing", 8)
 	vb.add_child(type_lbl)
-	blink_lbl = _lbl("tap to continue" if touch else "click to continue", 17, C_DIM, font_i)
+	var prompt := ("tap to continue" if touch else "click to continue")
+	if Feel.on("hold_skip"):
+		prompt += "    (hold to skip)"
+	blink_lbl = _lbl(prompt, 17, C_DIM, font_i)
 	blink_lbl.visible = not showcase
 	blink_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(blink_lbl)
+	skip_bar = Control.new()
+	skip_bar.custom_minimum_size = Vector2(240, 8)
+	skip_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	skip_bar.visible = not showcase
+	skip_bar.draw.connect(_draw_skip_bar)
+	vb.add_child(skip_bar)
 	_next_line()
+
+
+## Draws the thin ember fill beneath the story-card prompt while holding to skip.
+func _draw_skip_bar() -> void:
+	if skip_bar == null or not Feel.on("hold_skip") or skip_t <= 0.03:
+		return
+	var k := clampf(skip_t / maxf(0.01, Feel.HOLD_SKIP_MS / 1000.0), 0.0, 1.0)
+	var w := 220.0
+	var h := 3.0
+	var x0 := (skip_bar.size.x - w) * 0.5
+	var y0 := (skip_bar.size.y - h) * 0.5
+	var fade := clampf(k * 4.0, 0.0, 1.0)
+	skip_bar.draw_rect(Rect2(x0, y0, w, h), Color(0.32, 0.27, 0.23, 0.5 * fade))
+	skip_bar.draw_rect(Rect2(x0, y0, w * k, h), Color(C_EMBER.r, C_EMBER.g, C_EMBER.b, 0.9 * fade))
+	if w * k > 4.0:
+		skip_bar.draw_rect(Rect2(x0 + w * k - 4.0, y0, 4.0, h), Color(1.0, 0.94, 0.78, 0.95 * fade))
 
 
 func dialog(entries: Array, cb: Callable = Callable()) -> void:
@@ -1117,7 +1210,7 @@ func show_pause() -> void:
 	var names: Array = game.boon_names()
 	var bt := "Kindlings:  " + (", ".join(PackedStringArray(names)) if names.size() > 0 else "none yet")
 	vb.add_child(_wrapped(bt, 18, C_PARCH, 900.0))
-	vb.add_child(_spacer(12))
+	vb.add_child(_spacer(6))
 	vb.add_child(_wrapped("Your descent is saved at every lamp you light and every depth you reach.", 20, C_DIM, 900.0))
 	vb.add_child(_options_row())
 	# Resume and the bestiary share a row, to keep the column short.
@@ -1132,52 +1225,103 @@ func show_pause() -> void:
 		var cc := CenterContainer.new()
 		cc.add_child(b)
 		vb.add_child(cc)
+	_nav_setup("Resume")
 
 
-## Small switches on the pause screen. Each press flips one and rewrites its label.
+## Small switches on the pause and options screens, arranged in two balanced
+## rows so they fit comfortably on a 1280x720 frame.
 func _options_row() -> Control:
-	var row := HBoxContainer.new()
-	row.alignment = BoxContainer.ALIGNMENT_CENTER
-	row.add_theme_constant_override("separation", 10)
-	var keys := ["sound", "shake", "fps", "fast"]
+	var keys := ["sound", "shake", "flash", "captions", "fps", "fast"]
 	if touch:
 		keys.insert(1, "haptics")
-	for k in keys:
-		var b := _btn(_opt_text(k), func(): pass, 215.0 if keys.size() < 5 else 196.0)
-		b.add_theme_font_size_override("font_size", 20)
-		b.pressed.connect(_opt_flip.bind(k, b))
-		row.add_child(b)
-	return row
+	var split := ceili(keys.size() / 2.0)
+	var bw := 260.0 if split <= 3 else 235.0
+	var col := VBoxContainer.new()
+	col.alignment = BoxContainer.ALIGNMENT_CENTER
+	col.add_theme_constant_override("separation", 8)
+	col.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for r in 2:
+		var row := HBoxContainer.new()
+		row.alignment = BoxContainer.ALIGNMENT_CENTER
+		row.add_theme_constant_override("separation", 10)
+		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var a := r * split
+		var z := mini(keys.size(), a + split)
+		for i in range(a, z):
+			var k: String = keys[i]
+			var b := _btn(_opt_text(k), Callable(), bw)
+			b.custom_minimum_size.y = 46
+			b.add_theme_font_size_override("font_size", 20)
+			b.pressed.connect(_opt_flip.bind(k, b))
+			row.add_child(b)
+		col.add_child(row)
+	return col
 
 
 func _opt_text(k: String) -> String:
 	if k == "shake":
-		return "Shake:  " + ["off", "low", "full"][clampi(int(main.profile["shake"]), 0, 2)]
-	var on: bool = main.profile[k]
+		return "Shake:  " + ["off", "low", "full"][clampi(int(main.profile.get("shake", 2)), 0, 2)]
+	if k == "flash":
+		return "Flash:  " + ["off", "low", "full"][clampi(int(main.profile.get("flash", 2)), 0, 2)]
+	var on: bool = bool(main.profile.get(k, false))
 	match k:
 		"sound":
 			return "Sound:  " + ("on" if on else "off")
 		"haptics":
 			return "Rumble:  " + ("on" if on else "off")
+		"captions":
+			return "Captions:  " + ("on" if on else "off")
 		"fps":
 			return "Frame rate:  " + ("shown" if on else "hidden")
 	return "Picture:  " + ("fast" if on else "sharp")
 
 
 func _opt_flip(k: String, b: Button) -> void:
-	if k == "shake":
+	if k == "shake" or k == "flash":
 		# Full, then low, then off, then round again.
-		main.profile[k] = (int(main.profile[k]) + 2) % 3
+		main.profile[k] = (int(main.profile.get(k, 2)) + 2) % 3
 	else:
-		main.profile[k] = not main.profile[k]
+		main.profile[k] = not bool(main.profile.get(k, false))
+		if k == "captions" and not main.profile["captions"]:
+			sfx_captions.clear()
 	main.apply_options()
 	main._save_profile()
 	b.text = _opt_text(k)
 	Sfx.play("ui_ok")
 
 
+## Scales full-screen flashes and hit washes by the player's flash setting.
+func flash_scale() -> float:
+	if not Feel.on("flash_safety") or main == null:
+		return 1.0
+	var idx := clampi(int(main.profile.get("flash", 2)), 0, 2)
+	return float(Feel.FLASH_LEVELS[idx])
+
+
+## Enforces a rolling cap on how many white flashes may fire per second.
+func _flash_allow() -> bool:
+	if not Feel.on("flash_safety"):
+		return true
+	var win: float = Feel.FLASH_WINDOW_MS / 1000.0
+	var i := _flash_ts.size() - 1
+	while i >= 0:
+		if t - _flash_ts[i] >= win or _flash_ts[i] > t:
+			_flash_ts.remove_at(i)
+		i -= 1
+	if _flash_ts.size() >= Feel.FLASH_MAX_PER_SEC_N:
+		return false
+	_flash_ts.append(t)
+	return true
+
+
 func flash_white(a: float) -> void:
-	flash_w = maxf(flash_w, a)
+	var sc := flash_scale()
+	if sc <= 0.0:
+		flash_w = 0.0
+		return
+	if not _flash_allow():
+		return
+	flash_w = maxf(flash_w, a * sc)
 
 
 ## Wren is struck: the edges redden and the screen blushes for an instant, both
@@ -1185,7 +1329,55 @@ func flash_white(a: float) -> void:
 func hurt_hit(k: float) -> void:
 	k = clampf(k, 0.0, 1.0)
 	hurt = maxf(hurt, 0.6 + 0.4 * k)
-	hurt_wash = maxf(hurt_wash, 0.3 + 0.7 * k)
+	var sc := flash_scale()
+	if sc <= 0.0:
+		hurt_wash = 0.0
+	else:
+		hurt_wash = maxf(hurt_wash, (0.3 + 0.7 * k) * sc)
+
+
+## Jolts a power slot when Wren tries a power that is on cooldown or short of oil.
+func refuse(slot_id: String) -> void:
+	if not Feel.on("refuse_feedback"):
+		return
+	refuse_timers[slot_id] = Feel.REFUSE_SHAKE_MS / 1000.0
+	refuse_count += 1
+	last_refuse_id = slot_id
+	if pad != null and pad.has_method("refuse"):
+		pad.refuse(slot_id)
+
+
+## Queues an optional directional caption for an important sound cue.
+func caption_sfx(text: String, world_pos: Vector2 = Vector2.INF) -> void:
+	if text == "" or main == null or not Feel.on("sound_captions"):
+		return
+	if not bool(main.profile.get("captions", false)) or lesson_quiet:
+		return
+	var dur: float = Feel.CAPTION_DUR_MS / 1000.0
+	var dir_s := _caption_dir(world_pos)
+	for entry in sfx_captions:
+		if entry["text"] == text:
+			entry["t"] = dur
+			entry["dur"] = dur
+			if world_pos != Vector2.INF:
+				entry["pos"] = world_pos
+				entry["dir"] = dir_s
+			return
+	while sfx_captions.size() >= Feel.CAPTION_MAX_N:
+		sfx_captions.pop_front()
+	sfx_captions.append({"text": text, "pos": world_pos, "dir": dir_s, "t": dur, "dur": dur})
+
+
+func _caption_dir(world_pos: Vector2) -> String:
+	if world_pos == Vector2.INF or game == null or not is_instance_valid(game):
+		return ""
+	var sp: Vector2 = game.screen_pos(world_pos) - hud_group.position
+	var d: Vector2 = sp - hud_c.size * 0.5
+	if d.length() < 60.0:
+		return ""
+	if absf(d.x) >= absf(d.y):
+		return "<" if d.x < 0.0 else ">"
+	return "^" if d.y < 0.0 else "v"
 
 
 ## A short rumble on phones; calls that come too close together are dropped.
@@ -1310,6 +1502,7 @@ func show_death() -> void:
 		var cc := CenterContainer.new()
 		cc.add_child(b)
 		vb.add_child(cc)
+	_nav_setup()
 
 
 func _resolve_text(b: Button) -> void:
@@ -1349,6 +1542,7 @@ func show_town() -> void:
 	row.add_child(_btn("Bestiary", show_codex.bind(show_town), 260.0))
 	row.add_child(_btn("Back", show_title, 260.0))
 	vb.add_child(row)
+	_nav_setup()
 
 
 func _town_card(l: Dictionary) -> Control:
@@ -1356,6 +1550,7 @@ func _town_card(l: Dictionary) -> Control:
 	var cost := int(l["cost"])
 	var afford: bool = int(main.profile["embers"]) >= cost
 	var b := Button.new()
+	b.focus_mode = Control.FOCUS_NONE
 	b.custom_minimum_size = Vector2(390, 150)
 	b.add_theme_stylebox_override("normal", _frame_sb("ui_btn_hot" if have else "ui_btn", 20))
 	b.add_theme_stylebox_override("hover", _frame_sb("ui_btn_hot", 20))
@@ -1445,6 +1640,7 @@ func show_deeds() -> void:
 	row.add_child(rb)
 	row.add_child(_btn("Back", show_town, 240.0))
 	vb.add_child(row)
+	_nav_setup()
 
 
 # --- The bestiary ------------------------------------------------------------------
@@ -1685,6 +1881,163 @@ func show_end(kind: int) -> void:
 	vb.add_child(cc)
 
 
+# --- Menu navigation ------------------------------------------------------------
+
+## Gathers visible, active buttons in the current modal and adds a subtle
+## ember highlight overlay for keyboard navigation.
+func _nav_setup(default_label: String = "") -> void:
+	nav_btns.clear()
+	nav_idx = 0
+	nav_dir = Vector2i.ZERO
+	nav_key = 0
+	nav_rep_t = 0.0
+	if modal_root == null:
+		return
+	_nav_collect(modal_root)
+	for i in nav_btns.size():
+		var b := nav_btns[i]
+		b.mouse_entered.connect(_nav_hover.bind(b))
+		if default_label != "" and b.text == default_label:
+			nav_idx = i
+	nav_hl = Control.new()
+	_full(nav_hl)
+	nav_hl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	nav_hl.draw.connect(_draw_nav_hl)
+	modal_root.add_child(nav_hl)
+
+
+func _nav_collect(node: Node) -> void:
+	for ch in node.get_children():
+		if ch is Button:
+			var b := ch as Button
+			if b.visible and not b.disabled:
+				nav_btns.append(b)
+		elif ch.get_child_count() > 0:
+			_nav_collect(ch)
+
+
+func _nav_hover(b: Button) -> void:
+	var idx := nav_btns.find(b)
+	if idx >= 0 and idx != nav_idx:
+		nav_idx = idx
+		if nav_hl != null:
+			nav_hl.queue_redraw()
+
+
+func _nav_move(dir: Vector2i) -> void:
+	if nav_btns.is_empty():
+		return
+	nav_used = true
+	var n := nav_btns.size()
+	if n == 1:
+		nav_idx = 0
+		if nav_hl != null:
+			nav_hl.queue_redraw()
+		return
+	var cur := nav_btns[clampi(nav_idx, 0, n - 1)]
+	var cur_r := cur.get_global_rect()
+	var cur_c := cur_r.get_center()
+	var laid_out := cur_r.size.x > 1.0 and cur_r.size.y > 1.0
+	var best := -1
+	var best_score := 1e12
+	if laid_out:
+		for i in n:
+			if i == nav_idx:
+				continue
+			var b := nav_btns[i]
+			if not is_instance_valid(b) or not b.visible or b.disabled:
+				continue
+			var br := b.get_global_rect()
+			var d := br.get_center() - cur_c
+			var along: float = d.x * dir.x + d.y * dir.y
+			if along <= 4.0:
+				continue
+			var perp: float = absf(d.y) if dir.x != 0 else absf(d.x)
+			if dir.x != 0 and perp > maxf(cur_r.size.y, br.size.y) * 0.85:
+				continue
+			var score := along + perp * (3.0 if dir.x != 0 else 1.8)
+			if score < best_score:
+				best_score = score
+				best = i
+		# Wrap around within the same row for horizontal moves, or top/bottom for vertical.
+		if best == -1 and dir.x != 0:
+			var far := -1e12
+			for i in n:
+				if i == nav_idx:
+					continue
+				var b := nav_btns[i]
+				if not is_instance_valid(b) or not b.visible or b.disabled:
+					continue
+				var br := b.get_global_rect()
+				if absf(br.get_center().y - cur_c.y) > maxf(cur_r.size.y, br.size.y) * 0.85:
+					continue
+				var proj: float = -(br.get_center().x - cur_c.x) * dir.x
+				if proj > far:
+					far = proj
+					best = i
+	if best == -1:
+		var step := dir.y if dir.y != 0 else dir.x
+		best = posmod(nav_idx + step, n)
+	if best != nav_idx:
+		nav_idx = best
+		Sfx.play("ui", -10.0)
+	if nav_hl != null:
+		nav_hl.queue_redraw()
+
+
+func _nav_activate() -> void:
+	if nav_btns.is_empty():
+		return
+	var b := nav_btns[clampi(nav_idx, 0, nav_btns.size() - 1)]
+	if not is_instance_valid(b) or not b.visible or b.disabled:
+		return
+	Sfx.play("ui_ok")
+	b.emit_signal("pressed")
+
+
+## Draws a crisp carved-ember highlight around the focused modal button.
+func _draw_nav_hl() -> void:
+	if nav_hl == null or not Feel.on("menu_nav") or (touch and not nav_used):
+		return
+	if nav_idx < 0 or nav_idx >= nav_btns.size():
+		return
+	var b := nav_btns[nav_idx]
+	if not is_instance_valid(b) or not b.visible or b.disabled:
+		return
+	var gr := b.get_global_rect()
+	if gr.size.x < 4.0 or gr.size.y < 4.0:
+		return
+	var r := Rect2(gr.position - nav_hl.get_global_position(), gr.size)
+	var fr := r.grow(2.0)
+	var pulse := 0.82 + 0.18 * sin(t * 5.0)
+	nav_hl.draw_rect(r, Color(C_EMBER.r, C_EMBER.g, C_EMBER.b, 0.07))
+	nav_hl.draw_rect(fr, Color(C_EMBER.r, C_EMBER.g, C_EMBER.b, pulse), false, 2.0)
+	var corn := Color(1.0, 0.88, 0.62, 0.95)
+	var leg := 10.0
+	for p in [
+		[fr.position, Vector2(1, 0), Vector2(0, 1)],
+		[Vector2(fr.end.x, fr.position.y), Vector2(-1, 0), Vector2(0, 1)],
+		[Vector2(fr.position.x, fr.end.y), Vector2(1, 0), Vector2(0, -1)],
+		[fr.end, Vector2(-1, 0), Vector2(0, -1)],
+	]:
+		var o: Vector2 = p[0]
+		nav_hl.draw_line(o, o + p[1] * leg, corn, 2.5)
+		nav_hl.draw_line(o, o + p[2] * leg, corn, 2.5)
+
+
+func _nav_key_dir(k: int) -> Vector2i:
+	match k:
+		KEY_UP, KEY_W:
+			return Vector2i(0, -1)
+		KEY_DOWN, KEY_S:
+			return Vector2i(0, 1)
+		KEY_LEFT, KEY_A:
+			return Vector2i(-1, 0)
+		KEY_RIGHT, KEY_D:
+			return Vector2i(1, 0)
+	return Vector2i.ZERO
+
+
 # --- Input ----------------------------------------------------------------------
 
 func _input(ev: InputEvent) -> void:
@@ -1693,6 +2046,72 @@ func _input(ev: InputEvent) -> void:
 		return
 	if modal == "" or modal == "fade":
 		return
+	# Hold-to-skip on story cards: tap advances one card, hold skips all.
+	if modal == "cards" and Feel.on("hold_skip"):
+		var hold_btn := false
+		if ev is InputEventKey and not ev.echo:
+			var ck: int = ev.physical_keycode
+			if ck == KEY_E and ev.pressed:
+				get_viewport().set_input_as_handled()
+				_advance()
+				return
+			hold_btn = ck == KEY_SPACE or ck == KEY_ENTER or ck == KEY_KP_ENTER
+		elif ev is InputEventMouseButton and ev.button_index == MOUSE_BUTTON_LEFT:
+			hold_btn = true
+		if hold_btn:
+			get_viewport().set_input_as_handled()
+			if ev.pressed:
+				skip_held = true
+				skip_t = 0.0
+			elif skip_held:
+				var held_t := skip_t
+				skip_held = false
+				skip_t = 0.0
+				if skip_bar != null:
+					skip_bar.queue_redraw()
+				if held_t < Feel.HOLD_SKIP_MS / 1000.0:
+					_advance()
+			return
+	# Keyboard navigation inside button modals.
+	if Feel.on("menu_nav") and modal in NAV_MODALS and ev is InputEventKey:
+		var nk: int = ev.physical_keycode
+		if not ev.pressed:
+			if nk == nav_key:
+				nav_dir = Vector2i.ZERO
+				nav_key = 0
+			return
+		if ev.echo:
+			if _nav_key_dir(nk) != Vector2i.ZERO:
+				get_viewport().set_input_as_handled()
+			return
+		if nk == KEY_ESCAPE or (nk == KEY_P and modal == "pause"):
+			match modal:
+				"pause":
+					get_viewport().set_input_as_handled()
+					_close_modal()
+					return
+				"options", "town", "depths":
+					get_viewport().set_input_as_handled()
+					Sfx.play("ui", -8.0)
+					show_title()
+					return
+				"deeds":
+					get_viewport().set_input_as_handled()
+					Sfx.play("ui", -8.0)
+					show_town()
+					return
+		var ndir := _nav_key_dir(nk)
+		if ndir != Vector2i.ZERO:
+			get_viewport().set_input_as_handled()
+			_nav_move(ndir)
+			nav_dir = ndir
+			nav_key = nk
+			nav_rep_t = Feel.MENU_REPEAT_DELAY_MS / 1000.0
+			return
+		if nk == KEY_ENTER or nk == KEY_KP_ENTER or nk == KEY_SPACE or (modal == "title" and nk == KEY_E and nav_idx == 0):
+			get_viewport().set_input_as_handled()
+			_nav_activate()
+			return
 	var press := false
 	if ev is InputEventKey and ev.pressed and not ev.echo:
 		var k: int = ev.physical_keycode
@@ -1703,6 +2122,10 @@ func _input(ev: InputEvent) -> void:
 		if modal == "pause" and (k == KEY_ESCAPE or k == KEY_P):
 			get_viewport().set_input_as_handled()
 			_close_modal()
+			return
+		if modal == "options" and k == KEY_ESCAPE:
+			get_viewport().set_input_as_handled()
+			show_title()
 			return
 		if modal == "codex":
 			var turn := 0
@@ -1737,6 +2160,88 @@ func _input(ev: InputEvent) -> void:
 
 # --- Per-frame ------------------------------------------------------------------
 
+## Advances one bar's delayed catch-up trail and returns (trail, wait, cur).
+func _step_trail(cur: float, last: float, trail: float, wait: float, dt: float) -> Vector3:
+	if not Feel.on("bar_trail"):
+		return Vector3(cur, 0.0, cur)
+	if cur < last - 0.0005:
+		trail = maxf(trail, last)
+		wait = Feel.BAR_TRAIL_WAIT_MS / 1000.0
+	elif cur > last + 0.0005:
+		if cur >= trail:
+			trail = cur
+			wait = 0.0
+		else:
+			trail = maxf(trail, cur)
+	if wait > 0.0:
+		wait = maxf(0.0, wait - dt)
+	elif trail > cur:
+		var drain_s := maxf(0.01, Feel.BAR_TRAIL_DRAIN_MS / 1000.0)
+		trail = maxf(cur, trail - dt / drain_s)
+	else:
+		trail = cur
+	return Vector3(trail, wait, cur)
+
+
+func _update_trails(dt: float) -> void:
+	if game == null:
+		return
+	var oil_k: float = clampf(game.oil / maxf(game.max_oil, 1.0), 0.0, 1.0)
+	if game != _trail_game:
+		_trail_game = game
+		oil_trail = oil_k
+		oil_trail_wait = 0.0
+		oil_last_k = oil_k
+		boss_trail = 1.0
+		boss_trail_wait = 0.0
+		boss_last_fr = 1.0
+		_boss_trail_id = 0
+		nem_trails.clear()
+	else:
+		var ot := _step_trail(oil_k, oil_last_k, oil_trail, oil_trail_wait, dt)
+		oil_trail = ot.x
+		oil_trail_wait = ot.y
+		oil_last_k = ot.z
+	if game.boss_started and not game.boss_dead and is_instance_valid(game.boss) and game.boss.awake:
+		var fr: float = clampf(game.boss.hp / maxf(game.boss.max_hp, 1.0), 0.0, 1.0)
+		var bid: int = game.boss.get_instance_id()
+		if bid != _boss_trail_id:
+			_boss_trail_id = bid
+			boss_trail = fr
+			boss_trail_wait = 0.0
+			boss_last_fr = fr
+		else:
+			var bt := _step_trail(fr, boss_last_fr, boss_trail, boss_trail_wait, dt)
+			boss_trail = bt.x
+			boss_trail_wait = bt.y
+			boss_last_fr = bt.z
+	else:
+		_boss_trail_id = 0
+	var live_nem := 0
+	for e in game.enemies:
+		if e.dead or not e.nemesis:
+			continue
+		live_nem += 1
+		var nid: int = e.get_instance_id()
+		var hp_k: float = clampf(e.hp / maxf(e.max_hp, 1.0), 0.0, 1.0)
+		if not nem_trails.has(nid):
+			nem_trails[nid] = {"trail": hp_k, "wait": 0.0, "last": hp_k}
+		else:
+			var nd: Dictionary = nem_trails[nid]
+			var nt := _step_trail(hp_k, float(nd["last"]), float(nd["trail"]), float(nd["wait"]), dt)
+			nd["trail"] = nt.x
+			nd["wait"] = nt.y
+			nd["last"] = nt.z
+	if nem_trails.size() > live_nem:
+		var stale: Array = []
+		for nid in nem_trails:
+			var obj := instance_from_id(int(nid))
+			if obj == null or not is_instance_valid(obj) or bool(obj.get("dead")):
+				stale.append(nid)
+		for nid in stale:
+			nem_trails.erase(nid)
+
+
 func _process(dt: float) -> void:
 	t += dt
 	hurt = maxf(0.0, hurt - dt * 2.2)
@@ -1746,12 +2251,15 @@ func _process(dt: float) -> void:
 		low = 0.22 + 0.14 * sin(t * 5.0)
 	var red := maxf(hurt, low) if in_game else 0.0
 	hurt_wash = maxf(0.0, hurt_wash - dt * 7.0)
+	flash_w = maxf(0.0, flash_w - dt * 9.0)
+	if flash_scale() <= 0.0:
+		hurt_wash = 0.0
+		flash_w = 0.0
 	var wash := hurt_wash if in_game else 0.0
 	vmat.set_shader_parameter("hurt", red)
 	vmat.set_shader_parameter("wash", wash)
 	# Full-screen layers are only drawn while they have something to show.
 	vig.visible = red > 0.01 or wash > 0.01
-	flash_w = maxf(0.0, flash_w - dt * 9.0)
 	flash_rect.color.a = flash_w * 0.2
 	flash_rect.visible = flash_w > 0.01 and in_game
 	hud_group.visible = in_game
@@ -1766,6 +2274,47 @@ func _process(dt: float) -> void:
 		bg_c.queue_redraw()
 	if blink_lbl != null:
 		blink_lbl.modulate.a = 0.75 + 0.25 * sin(t * 3.0) if not typing else 0.0
+
+	# Hold-to-skip progress on story cards.
+	if modal == "cards" and Feel.on("hold_skip") and skip_held:
+		skip_t += dt
+		if skip_bar != null:
+			skip_bar.queue_redraw()
+		if skip_t >= Feel.HOLD_SKIP_MS / 1000.0:
+			skip_held = false
+			skip_t = 0.0
+			Sfx.play("ui_ok")
+			_finish_modal()
+	elif skip_t > 0.0:
+		skip_t = maxf(0.0, skip_t - dt * 4.0)
+		if skip_bar != null:
+			skip_bar.queue_redraw()
+
+	# Menu keyboard hold-to-repeat and subtle ember highlight pulse.
+	if Feel.on("menu_nav") and modal in NAV_MODALS:
+		if nav_dir != Vector2i.ZERO:
+			if nav_key != 0 and not Input.is_physical_key_pressed(nav_key):
+				nav_dir = Vector2i.ZERO
+				nav_key = 0
+			else:
+				nav_rep_t -= dt
+				var rate_s := maxf(0.01, Feel.MENU_REPEAT_RATE_MS / 1000.0)
+				while nav_rep_t <= 0.0:
+					_nav_move(nav_dir)
+					nav_rep_t += rate_s
+		if nav_hl != null:
+			nav_hl.queue_redraw()
+
+	if not refuse_timers.is_empty():
+		var rdone: Array[String] = []
+		for rk in refuse_timers:
+			var rem: float = float(refuse_timers[rk]) - dt
+			if rem <= 0.0:
+				rdone.append(rk)
+			else:
+				refuse_timers[rk] = rem
+		for rk in rdone:
+			refuse_timers.erase(rk)
 
 	punch_t += dt
 	if punch_t < 1.3:
@@ -1804,6 +2353,14 @@ func _process(dt: float) -> void:
 		pad.game = game
 	if not in_game:
 		return
+	_update_trails(dt)
+	if modal == "" and not sfx_captions.is_empty():
+		var ci := sfx_captions.size() - 1
+		while ci >= 0:
+			sfx_captions[ci]["t"] = float(sfx_captions[ci]["t"]) - dt
+			if float(sfx_captions[ci]["t"]) <= 0.0:
+				sfx_captions.remove_at(ci)
+			ci -= 1
 	if OS.has_feature("mobile") and Engine.get_frames_drawn() % 30 == 0:
 		_fit_safe_area()
 	fps_lbl.visible = main.profile["fps"] and not showcase
@@ -1891,6 +2448,8 @@ func _draw_hud() -> void:
 	if game.oil < game.bolt_cost():
 		oil_c = oil_c.darkened(0.45)
 	c.draw_rect(Rect2(bx - 2, by - 2, bw + 4, 16), Color(0, 0, 0, 0.65))
+	if Feel.on("bar_trail") and oil_trail > oil_k + 0.002:
+		c.draw_rect(Rect2(bx, by, bw * oil_trail, 12), Color(0.94, 0.84, 0.60, 0.72))
 	c.draw_rect(Rect2(bx, by, bw * oil_k, 12), oil_c)
 	c.draw_rect(Rect2(bx, by, bw * oil_k, 4), oil_c.lightened(0.35) * Color(1, 1, 1, 0.8))
 	c.draw_rect(Rect2(bx + bw * game.GLOAM_LOW - 1, by, 2, 12), Color(0.6, 0.55, 0.5, 0.45))
@@ -1928,10 +2487,54 @@ func _draw_hud() -> void:
 		var fr: float = clampf(game.boss.hp / game.boss.max_hp, 0.0, 1.0)
 		c.draw_string(font_b, Vector2(x0, y0 - 9), "MAREN,  THE  HOLLOW  WARDEN", HORIZONTAL_ALIGNMENT_CENTER, w, 30, C_EMBER)
 		c.draw_rect(Rect2(x0 - 3, y0 - 3, w + 6, 18), Color(0, 0, 0, 0.75))
+		if Feel.on("bar_trail") and boss_trail > fr + 0.002:
+			c.draw_rect(Rect2(x0, y0, w * boss_trail, 12), Color(0.92, 0.74, 0.66, 0.78))
 		c.draw_rect(Rect2(x0, y0, w * fr, 12), Color(0.85, 0.25, 0.15))
 		c.draw_rect(Rect2(x0, y0, w * fr, 4), Color(1.0, 0.55, 0.3))
 		for m in [0.33, 0.66]:
 			c.draw_rect(Rect2(x0 + w * m - 1, y0, 2, 12), Color(0, 0, 0, 0.8))
+	_draw_captions(c, vs)
+
+
+## Draws optional directional captions for important sounds in the lower-right
+## corner, clear of the power bar and minimap.
+func _draw_captions(c: Control, vs: Vector2) -> void:
+	if sfx_captions.is_empty() or modal != "" or showcase or not Feel.on("sound_captions"):
+		return
+	var rx := vs.x - 24.0
+	var pad_x := 12.0
+	var row_h := 28.0
+	var gap := 6.0
+	var base_y := (mini_bg.position.y + mini_bg.size.y + 16.0) if touch else (vs.y - 96.0)
+	for i in sfx_captions.size():
+		var item: Dictionary = sfx_captions[i]
+		var rem: float = float(item["t"])
+		var dur: float = maxf(0.1, float(item["dur"]))
+		var a := clampf(minf(rem / 0.45, (dur - rem) / 0.12), 0.0, 1.0)
+		var dir_s: String = _caption_dir(item["pos"]) if item["pos"] != Vector2.INF else str(item["dir"])
+		var label: String = str(item["text"])
+		if dir_s == ">":
+			label = label + "  >"
+		elif dir_s != "":
+			label = dir_s + "  " + label
+		var tw := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 20).x
+		var w := tw + pad_x * 2.0
+		var y := (base_y + i * (row_h + gap)) if touch else (base_y - (sfx_captions.size() - 1 - i) * (row_h + gap) - row_h)
+		var r := Rect2(rx - w, y, w, row_h)
+		c.draw_rect(r, Color(0.05, 0.04, 0.07, 0.78 * a))
+		c.draw_rect(r, Color(0.42, 0.34, 0.25, 0.72 * a), false, 1.0)
+		var tx := r.position.x + pad_x
+		var ty := r.position.y + row_h * 0.5 + 6.0
+		if dir_s != "" and dir_s != ">":
+			var dw := font.get_string_size(dir_s + "  ", HORIZONTAL_ALIGNMENT_LEFT, -1, 20).x
+			c.draw_string(font, Vector2(tx, ty), dir_s, HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(C_EMBER.r, C_EMBER.g, C_EMBER.b, a))
+			c.draw_string(font, Vector2(tx + dw, ty), str(item["text"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(C_PARCH.r, C_PARCH.g, C_PARCH.b, a))
+		elif dir_s == ">":
+			var bw_t := font.get_string_size(str(item["text"]) + "  ", HORIZONTAL_ALIGNMENT_LEFT, -1, 20).x
+			c.draw_string(font, Vector2(tx, ty), str(item["text"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(C_PARCH.r, C_PARCH.g, C_PARCH.b, a))
+			c.draw_string(font, Vector2(tx + bw_t, ty), ">", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(C_EMBER.r, C_EMBER.g, C_EMBER.b, a))
+		else:
+			c.draw_string(font, Vector2(tx, ty), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(C_PARCH.r, C_PARCH.g, C_PARCH.b, a))
 
 
 ## The row of powers along the bottom: what you have, what it is bound to,
@@ -1945,7 +2548,11 @@ func _draw_bar(c: Control, vs: Vector2) -> void:
 	var sy := vs.y - sw - 16.0
 	for i in slots.size():
 		var id: String = slots[i][1]
-		var r := Rect2(sx + i * (sw + gap), sy, sw, sw)
+		var ref_k := 0.0
+		if Feel.on("refuse_feedback") and refuse_timers.has(id):
+			ref_k = clampf(float(refuse_timers[id]) / maxf(0.001, Feel.REFUSE_SHAKE_MS / 1000.0), 0.0, 1.0)
+		var jolt := sin(ref_k * TAU * 2.5) * ref_k * Feel.REFUSE_SHAKE_PX if ref_k > 0.0 else 0.0
+		var r := Rect2(sx + i * (sw + gap) + jolt, sy, sw, sw)
 		var owned := true
 		var cdk := 0.0
 		var can_pay := true
@@ -1970,7 +2577,10 @@ func _draw_bar(c: Control, vs: Vector2) -> void:
 			c.draw_arc(r.get_center() + Vector2(0, -3), 6.0, PI, TAU, 10, Color(0.3, 0.27, 0.25), 2.5)
 		if cdk > 0.0:
 			c.draw_rect(Rect2(r.position.x, r.position.y + sw * (1.0 - cdk), sw, sw * cdk), Color(0, 0, 0, 0.7))
-		c.draw_rect(r, C_EMBER if ready else Color(0.35, 0.28, 0.22), false, 2.0)
+		var border_c := C_EMBER if ready else Color(0.35, 0.28, 0.22)
+		if ref_k > 0.0:
+			border_c = border_c.lerp(Color(0.86, 0.28, 0.24), ref_k * 0.85)
+		c.draw_rect(r, border_c, false, 2.0)
 		if id == "dash" and game.stats["dash_n"] > 1:
 			for k in game.stats["dash_n"]:
 				c.draw_rect(Rect2(r.position.x + 6 + k * 10, r.end.y - 10, 7, 5), Color(0.7, 0.95, 1.0) if k < game.dash_stock else Color(0.2, 0.25, 0.3))
@@ -2079,6 +2689,11 @@ func _draw_marks() -> void:
 			var bw := 60.0
 			var hp_k: float = clampf(e.hp / e.max_hp, 0.0, 1.0)
 			float_c.draw_rect(Rect2(sp + Vector2(-bw * 0.5, 6), Vector2(bw, 5)), Color(0, 0, 0, 0.7))
+			var nid: int = e.get_instance_id()
+			if Feel.on("bar_trail") and nem_trails.has(nid):
+				var nt: float = float(nem_trails[nid]["trail"])
+				if nt > hp_k + 0.002:
+					float_c.draw_rect(Rect2(sp + Vector2(-bw * 0.5, 6), Vector2(bw * nt, 5)), Color(0.92, 0.74, 0.66, 0.8))
 			float_c.draw_rect(Rect2(sp + Vector2(-bw * 0.5, 6), Vector2(bw * hp_k, 5)), Color(1.0, 0.35, 0.25))
 		if game.snuffed and not e.visible and d < 170.0 and (e.awake or d < 90.0) and e.kind != "slime" and e.kind != "slimelet":
 			var ep: Vector2 = game.screen_pos(e.center() + Vector2(0, -2)) - hud_group.position
