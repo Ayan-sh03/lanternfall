@@ -50,16 +50,32 @@ jobs:
           TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          json=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}/status" 2>/dev/null || echo '{"statuses":[]}')
-          state=$(printf '%s' "$json" | jq -r '[.statuses[] | select(.context == "signoff") | .state][0] // ""')
-          desc=$(printf '%s' "$json" | jq -r '[.statuses[] | select(.context == "signoff") | .description][0] // ""')
-          if [ "$state" = "success" ]; then
-            echo "Commit ${TARGET_SHA} is already signed off locally (${desc}); skipping cloud autotests."
+          check_signoff() {
+            local sha="$1"
+            local json state desc
+            json=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/status" 2>/dev/null || echo '{"statuses":[]}')
+            state=$(printf '%s' "$json" | jq -r '[.statuses[] | select(.context == "signoff") | .state][0] // ""')
+            desc=$(printf '%s' "$json" | jq -r '[.statuses[] | select(.context == "signoff") | .description][0] // ""')
+            if [ "$state" = "success" ]; then
+              echo "Commit ${sha} is already signed off locally (${desc}); skipping cloud autotests."
+              return 0
+            fi
+            return 1
+          }
+          if check_signoff "${TARGET_SHA}"; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No green signoff status on ${TARGET_SHA}; running parallel Linux headless autotests."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            parent2=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}" --jq '.parents[1].sha // ""' 2>/dev/null || echo "")
+            if [ -n "$parent2" ] && check_signoff "$parent2"; then
+              echo "Merge commit ${TARGET_SHA} inherits local signoff from merged PR head ${parent2}; skipping cloud autotests."
+              echo "signed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "No green signoff status on ${TARGET_SHA}; running parallel Linux headless autotests."
+          echo "signed=false" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
         if: steps.signoff.outputs.signed != 'true'

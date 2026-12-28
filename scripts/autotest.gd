@@ -1473,6 +1473,30 @@ func check(label: String, ok: bool) -> void:
 	print("TOUCH %s  %s" % ["ok  " if ok else "FAIL", label])
 
 
+## The nearest open floor tile to `from` with no prop within reach, so no USE
+## stone can show there whatever the floor's seed laid out.
+func _open_tile_away_from_props(g, from: Vector2) -> Vector2:
+	var best := from
+	var bd := INF
+	for ty in g.H:
+		for tx in g.W:
+			var p: Vector2 = g.tile_center(Vector2i(tx, ty))
+			if g.solid_at(p):
+				continue
+			var d := (p - from).length_squared()
+			if d >= bd:
+				continue
+			var clear := true
+			for pr in g.props:
+				if (pr["pos"] - p).length() < 48.0:
+					clear = false
+					break
+			if clear:
+				bd = d
+				best = p
+	return best
+
+
 ## Drives the on-screen pad with injected touches (-- --autotest --touch).
 func touch_test() -> void:
 	main.slot = 9
@@ -1488,6 +1512,7 @@ func touch_test() -> void:
 	g.xp_next = 9999999
 	await w(1.2)
 	await shot("t_idle")
+	var start_pos: Vector2 = g.ppos
 	var vs: Vector2 = main.hud.root.size
 	var so := Vector2(170, vs.y - 170)
 	var x0: float = g.ppos.x
@@ -1495,19 +1520,39 @@ func touch_test() -> void:
 	drag(0, so + Vector2(70, 0))
 	await w(0.5)
 	check("the stick moves Wren", g.ppos.x > x0 + 10.0)
-	var e = g.spawn_enemy("husk", g.ppos + Vector2(-24, 0), 0)
+	# Release the stick and clear stray floor foes so Wren cannot sprint out of
+	# strike auto-aim range or lock onto another enemy during the STRIKE test.
+	tap(0, so, false)
+	await w(0.05)
+	for foe in g.enemies:
+		if not foe.dead and (foe.position - start_pos).length() < 160.0:
+			foe.dead = true
+			foe.visible = false
+	g.teleport(start_pos)
+	g.aim = Vector2.RIGHT
+	var foe_pos: Vector2 = start_pos + Vector2(-20, 0)
+	for off in [Vector2(-20, 0), Vector2(0, -20), Vector2(0, 20), Vector2(20, 0)]:
+		var cand: Vector2 = start_pos + off
+		if not g.solid_at(cand) and g.los(start_pos, cand):
+			foe_pos = cand
+			g.aim = -off.normalized()
+			break
+	var e = g.spawn_enemy("husk", foe_pos, 0)
 	e.awake = true
+	e.visible = true
 	e.hp = 99999.0
 	var hp0: float = e.hp
 	var sp := pad_pos(g, "strike")
 	tap(1, sp, true)
-	await w(0.45)
+	await w(0.35)
 	await shot("t_fight")
 	check("STRIKE turns to the nearest foe", g.aim.dot((e.center() - g.pcenter()).normalized()) > 0.9)
 	check("STRIKE lands", e.hp < hp0)
 	drag(1, sp + Vector2(0, -60))
 	await w(0.12)
 	check("dragging off the stone aims by hand", g.aim.y < -0.9)
+	tap(0, so, true)
+	await w(0.05)
 	tap(1, sp, false)
 	tap(0, so, false)
 	await w(0.2)
@@ -1528,13 +1573,32 @@ func touch_test() -> void:
 	await w(0.05)
 	check("DASH dashes", g.dash_t > 0.0 or g.dash_stock < stock)
 	await w(0.6)
+	# Place Wren on open floor away from every prop after the dash so a random
+	# dash direction cannot land next to a lamp or page.
+	g.teleport(_open_tile_away_from_props(g, start_pos))
+	await w(0.1)
 	check("no USE stone away from props", pad_pos(g, "use").x < 0.0)
-	await goto_prop(g, "chest")
-	await w(0.3)
+	var chest = null
+	for pr in g.props:
+		if pr["type"] == "chest" and not pr["done"] and not pr.get("secret", false):
+			chest = pr
+			break
+	if chest == null:
+		for pr in g.props:
+			if pr["type"] == "chest" and not pr["done"]:
+				chest = pr
+				break
+	if chest != null:
+		# Stand cleanly beside the chest on open floor, closer to it than any
+		# neighbouring prop tile.
+		var stand: Vector2 = chest["pos"]
+		if not g.solid_at(chest["pos"] + Vector2(0, 4)):
+			stand = chest["pos"] + Vector2(0, 4)
+		g.teleport(stand)
+		await w(0.2)
 	var up := pad_pos(g, "use")
 	check("USE stone appears by a chest", up.x > 0.0)
 	await shot("t_full")
-	var chest = g.near_prop
 	tap(2, up, true)
 	tap(2, up, false)
 	await w(0.3)
