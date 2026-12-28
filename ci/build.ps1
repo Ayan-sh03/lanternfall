@@ -50,7 +50,8 @@ if ($wantAndroid) {
 	if (-not $AndroidSdk -or -not (Test-Path (Join-Path $AndroidSdk "platform-tools"))) {
 		throw "Android SDK not found: '$AndroidSdk'"
 	}
-	$keytool = Join-Path $JavaHome (if ($onLinux) { "bin/keytool" } else { "bin\keytool.exe" })
+	$keytoolRel = if ($onLinux) { "bin/keytool" } else { "bin\keytool.exe" }
+	$keytool = if ($JavaHome) { Join-Path $JavaHome $keytoolRel } else { "" }
 	if (-not $JavaHome -or -not (Test-Path $keytool)) { throw "JDK not found: '$JavaHome'" }
 	$signerName = if ($onLinux) { "apksigner" } else { "apksigner.bat" }
 	$apksigner = (Get-ChildItem (Join-Path $AndroidSdk "build-tools") -Recurse -File -Filter $signerName |
@@ -319,7 +320,8 @@ Get-Item ($exes + $apks) | ForEach-Object { "{0,8:N1} MB  {1}" -f ($_.Length / 1
 
 # What the finished files say about themselves.
 if ($wantAndroid) {
-	$aapt = Join-Path (Split-Path $apksigner) (if ($onLinux) { "aapt2" } else { "aapt2.exe" })
+	$aaptName = if ($onLinux) { "aapt2" } else { "aapt2.exe" }
+	$aapt = Join-Path (Split-Path $apksigner) $aaptName
 	foreach ($apk in $apks) {
 		(& $aapt dump badging $apk | Select-String "^package:").Line -replace " platformBuild.*", ""
 	}
