@@ -3,6 +3,8 @@ extends Node
 ## are loaded from res://audio; anything without a file falls back to a sound
 ## synthesised here at startup.
 
+const Feel = preload("res://scripts/feel.gd")
+
 const RATE := 22050
 const MRATE := 11025
 
@@ -49,23 +51,40 @@ const ALIAS := {"hit_heavy": "hit", "crit": "hit_heavy", "hit_bolt": "hit", "bur
 const PRIO := {"death": 5, "levelup": 5, "kill": 4, "boom": 4, "roar": 4, "sting": 4, "punch": 4,
 	"telegraph": 4, "brute_roar": 4, "wisp_fuse": 4, "hurt_voice": 4, "husk_lunge": 3, "moth_bite": 3,
 	"crit": 3, "hit_heavy": 3, "slash3": 3, "clank": 3, "parry": 3, "heart": 3, "shatter": 3,
+	"refuse": 2,
 	"step": 0, "type": 0, "burn": 1, "ember_hit": 1, "ward_hit": 1, "zap_hit": 1, "cinder": 1,
 	"coins": 1, "pop": 1}
 ## The shortest time in seconds between two starts of one cue. A blow that lands
 ## on thirty foes at once is heard as one hit, not as thirty in a smear.
 const GAP := {"hit": 0.06, "hit_heavy": 0.06, "crit": 0.06, "hit_bolt": 0.06, "burn": 0.15,
 	"ember_hit": 0.1, "ward_hit": 0.12, "zap_hit": 0.08, "shatter": 0.08, "kill": 0.05, "step": 0.08,
-	"cinder": 0.05, "coins": 0.05, "slime": 0.15, "growl": 0.2, "husk_lunge": 0.15, "moth_bite": 0.15}
+	"cinder": 0.05, "coins": 0.05, "slime": 0.15, "growl": 0.2, "husk_lunge": 0.15, "moth_bite": 0.15,
+	"refuse": 0.1}
 const GAP_DEFAULT := 0.03
 ## At most this many of one cue sound at once; past that the oldest is cut.
-const MAX_SAME := {"step": 2, "burn": 2, "ember_hit": 2, "ward_hit": 2, "zap_hit": 2, "type": 2}
+const MAX_SAME := {"step": 2, "burn": 2, "ember_hit": 2, "ward_hit": 2, "zap_hit": 2, "type": 2, "refuse": 1}
 const MAX_SAME_DEFAULT := 3
 const VOICES := 28
+## D-minor pentatonic steps for rising combat-streak hits, matching Vesper's score.
+const STREAK_SEMITONES := [0, 2, 3, 5, 7, 10, 12, 14, 15, 17]
+## Loud peak cues that briefly dip the music bed so the blow reads clearly.
+const DUCK_CUES := ["parry", "boom", "roar", "levelup", "death", "power", "gong"]
+## Interface cues kept at true pitch during world slow-motion.
+const UI_CUES := ["ui", "ui_ok", "type", "refuse"]
 
 var voice_id: Array[String] = []
 var voice_prio := PackedInt32Array()
 var voice_t := PackedFloat64Array()
+var voice_base_pitch := PackedFloat32Array()
 var last_start := {}
+var last_variant := {}
+var streak_n := 0
+var streak_t := -10.0
+var last_pitch := 1.0
+var duck_cur := 0.0
+var duck_hold := 0.0
+var time_scale_target := 1.0
+var time_scale_cur := 1.0
 
 
 func _ready() -> void:
@@ -78,6 +97,8 @@ func _ready() -> void:
 		voice_id.append("")
 	voice_prio.resize(VOICES)
 	voice_t.resize(VOICES)
+	voice_base_pitch.resize(VOICES)
+	voice_base_pitch.fill(1.0)
 	for i in 2:
 		var m := AudioStreamPlayer.new()
 		m.volume_db = -60.0
@@ -142,7 +163,7 @@ func resolve(id: String) -> String:
 	return ""
 
 
-func play(id: String, vol_db: float = 0.0, pitch_var: float = 0.07) -> void:
+func play(id: String, vol_db: float = 0.0, pitch_var: float = 0.07, pitch_override: float = -1.0) -> void:
 	if muted:
 		return
 	var asked := id
@@ -181,19 +202,62 @@ func play(id: String, vol_db: float = 0.0, pitch_var: float = 0.07) -> void:
 	var stream
 	if file_sounds.has(id):
 		var variants: Array = file_sounds[id]
-		stream = variants[randi() % variants.size()]
+		var pick := 0
+		if variants.size() >= 2 and Feel.on("audio_anti_repeat"):
+			var prev: int = last_variant.get(id, -1)
+			if prev >= 0 and prev < variants.size():
+				pick = randi() % (variants.size() - 1)
+				if pick >= prev:
+					pick += 1
+			else:
+				pick = randi() % variants.size()
+		else:
+			pick = randi() % variants.size()
+		last_variant[id] = pick
+		stream = variants[pick]
 		vol_db += FILE_VOL.get(id, -5.0)
 	else:
 		stream = sounds[id]
+	var pitch := pitch_override if pitch_override > 0.0 else (1.0 + randf_range(-pitch_var, pitch_var))
 	last_start[id] = now
+	last_pitch = pitch
 	voice_id[v] = id
 	voice_prio[v] = prio
 	voice_t[v] = now
+	voice_base_pitch[v] = pitch
 	var p: AudioStreamPlayer = pool[v]
 	p.stream = stream
 	p.volume_db = vol_db
-	p.pitch_scale = 1.0 + randf_range(-pitch_var, pitch_var)
+	p.pitch_scale = maxf(0.05, pitch if UI_CUES.has(id) else pitch * time_scale_cur)
 	p.play()
+	if Feel.on("mix_ducking") and (DUCK_CUES.has(asked) or DUCK_CUES.has(id)):
+		duck_hold = maxf(duck_hold, Feel.DUCK_HOLD_MS / 1000.0)
+
+
+## Plays a cue climbed up the D-minor pentatonic scale as consecutive hits land
+## within the streak window, resetting back to the root after a lull.
+func play_streak(id: String, vol_db: float = 0.0) -> void:
+	if not Feel.on("streak_pitch"):
+		play(id, vol_db, 0.12)
+		return
+	var now := Time.get_ticks_msec() / 1000.0
+	if now - streak_t <= Feel.STREAK_RESET_MS / 1000.0:
+		streak_n = mini(streak_n + 1, Feel.STREAK_MAX_STEPS_N)
+	else:
+		streak_n = 0
+	streak_t = now
+	var step := mini(streak_n, STREAK_SEMITONES.size() - 1)
+	var pitch := pow(2.0, float(STREAK_SEMITONES[step]) / 12.0)
+	play(id, vol_db, 0.0, pitch)
+
+
+## Tracks world time dilation (0.3..1.0) so non-UI sounds dip slightly in slow-mo.
+func set_time_scale(scale: float) -> void:
+	if not Feel.on("slowmo_pitch"):
+		time_scale_target = 1.0
+		return
+	var t := clampf((scale - 0.3) / 0.7, 0.0, 1.0)
+	time_scale_target = lerpf(Feel.SLOWMO_PITCH_MIN_K, 1.0, t)
 
 
 func play_music(id: String) -> void:
@@ -215,7 +279,14 @@ func _process(dt: float) -> void:
 			np.stream = tracks[want]
 			np.volume_db = -45.0
 			np.play()
-	var target := -80.0 if muted else music_db
+	if Feel.on("mix_ducking") and duck_hold > 0.0:
+		duck_hold = maxf(0.0, duck_hold - dt)
+		duck_cur = move_toward(duck_cur, Feel.DUCK_DB, dt * 45.0)
+	else:
+		duck_hold = 0.0
+		var rel_rate := Feel.DUCK_DB / maxf(Feel.DUCK_RELEASE_MS / 1000.0, 0.05)
+		duck_cur = move_toward(duck_cur, 0.0, rel_rate * dt)
+	var target := -80.0 if muted else (music_db - duck_cur)
 	for i in 2:
 		var m: AudioStreamPlayer = mus[i]
 		if i == mus_i and playing != "":
@@ -224,6 +295,14 @@ func _process(dt: float) -> void:
 			m.volume_db = move_toward(m.volume_db, -60.0, dt * 28.0)
 			if m.volume_db <= -59.0 and m.playing:
 				m.stop()
+	var ts_target := time_scale_target if Feel.on("slowmo_pitch") else 1.0
+	var prev_ts := time_scale_cur
+	time_scale_cur = move_toward(time_scale_cur, ts_target, dt * 6.0)
+	if time_scale_cur != prev_ts or time_scale_cur != 1.0:
+		for i in pool.size():
+			var p: AudioStreamPlayer = pool[i]
+			if p.playing and not UI_CUES.has(voice_id[i]):
+				p.pitch_scale = maxf(0.05, voice_base_pitch[i] * time_scale_cur)
 
 
 # --- Sound effects --------------------------------------------------------------
@@ -364,6 +443,9 @@ func _build_sfx() -> void:
 	s["ui"] = _wav(_g({"dur": 0.04, "f0": 700.0, "vol": 0.2}))
 	s["ui_ok"] = _wav(_arp([880.0, 1320.0], "sin", 0.1, 0.05, 0.22))
 	s["type"] = _wav(_g({"dur": 0.018, "f0": 520.0, "wave": "sq", "vol": 0.14, "lp": 0.3}))
+	s["refuse"] = _wav(_mix([
+		[_g({"dur": 0.048, "f0": 230.0, "f1": 110.0, "wave": "tri", "vol": 0.22, "atk": 0.002, "curve": 2.4, "lp": 0.32}), 0.0],
+		[_g({"dur": 0.024, "wave": "noise", "vol": 0.16, "atk": 0.001, "curve": 2.8, "lp": 0.18}), 0.0]]))
 	s["shoot"] = _wav(_g({"dur": 0.16, "f0": 320.0, "f1": 520.0, "wave": "sq", "vol": 0.22, "vib": 0.1, "lp": 0.35}))
 	s["telegraph"] = _wav(_g({"dur": 0.3, "f0": 480.0, "f1": 900.0, "wave": "tri", "vol": 0.22, "atk": 0.1, "curve": 1.0}))
 	s["boom"] = _wav(_mix([
