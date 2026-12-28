@@ -12,8 +12,11 @@ const EchoS = preload("res://scripts/echo.gd")
 const Nemesis = preload("res://scripts/nemesis.gd")
 const MothS = preload("res://scripts/moth.gd")
 const RoomsS = preload("res://scripts/rooms.gd")
+const Feel = preload("res://scripts/feel.gd")
 
 const TS := 16
+const SOCD_H := [KEY_A, KEY_LEFT, KEY_D, KEY_RIGHT]
+const SOCD_V := [KEY_W, KEY_UP, KEY_S, KEY_DOWN]
 const AMBIENT := Color(0.14, 0.14, 0.23)
 const FOGC := Color(0.012, 0.012, 0.03)
 const MINI_FLOOR := Color(0.66, 0.6, 0.5, 0.95)
@@ -126,6 +129,21 @@ var bolt_cd := 0.0
 var atk_buf := 0.0
 var bolt_buf := 0.0
 var dash_buf := 0.0
+## Unified action buffer: newest press replaces older and fires on the first legal frame.
+var buf_act := ""
+var buf_t := 0.0
+var _buf_refused := false
+## Press-order stacks for horizontal and vertical movement keys (newest wins).
+var _socd_h: Array[int] = []
+var _socd_v: Array[int] = []
+var _socd_phys := {}
+## Fixed-step simulation accumulator and modal-transition guard.
+var _sim_acc := 0.0
+var _was_blocking := false
+## Rate limit and tally for action-refusal feedback.
+var _refuse_cd := 0.0
+var refuse_hits := 0
+var _turn_fx_cd := 0.0
 ## The on-screen pad when playing by touch; null with keyboard and mouse.
 var pad = null
 var dash_cd := 0.0
@@ -508,6 +526,11 @@ func load_floor(d: int, restore: Dictionary = {}) -> void:
 	teleport(spawn_at)
 	if moth != null:
 		moth.position = ppos
+	clear_buffers()
+	_clear_socd()
+	_sim_acc = 0.0
+	if Sfx.has_method("set_time_scale"):
+		Sfx.set_time_scale(1.0)
 	snuffed = false
 	snuff_k = 0.0
 	echo_track.clear()
@@ -866,6 +889,80 @@ func move_body(pos: Vector2, d: Vector2, r: float) -> Vector2:
 	return pos
 
 
+## Slides Wren through the tile grid with doorway and dash corner correction:
+## clipping one side of an opening glides smoothly around instead of catching,
+## while flat walls and symmetric pillars still stop her cleanly.
+func move_player_body(pos: Vector2, d: Vector2, r: float, steer: Vector2, max_nudge: float) -> Vector2:
+	var steps := maxi(1, int(ceil(d.length() / 4.0)))
+	var sd := d / steps
+	var can_nudge := Feel.on("corner_nudge") and max_nudge > 0.0
+	var lim := ceili(max_nudge) if can_nudge else 0
+	for i in steps:
+		if sd.x != 0.0:
+			if not _box_blocked(pos.x + sd.x, pos.y, r):
+				pos.x += sd.x
+			elif can_nudge and absf(steer.y) < 0.35:
+				var sgn := 0.0
+				var clear_off := 0.0
+				for off in range(1, lim + 1):
+					var foff := float(off)
+					var p_ok := not _box_blocked(pos.x + sd.x, pos.y + foff, r) and not _box_blocked(pos.x, pos.y + foff, r)
+					var n_ok := not _box_blocked(pos.x + sd.x, pos.y - foff, r) and not _box_blocked(pos.x, pos.y - foff, r)
+					if p_ok and n_ok:
+						break
+					if p_ok:
+						sgn = 1.0
+						clear_off = foff
+						break
+					if n_ok:
+						sgn = -1.0
+						clear_off = foff
+						break
+				if sgn != 0.0:
+					var nudge := minf(absf(sd.x), clear_off)
+					if not _box_blocked(pos.x, pos.y + sgn * nudge, r):
+						pos.y += sgn * nudge
+						if not _box_blocked(pos.x + sd.x, pos.y, r):
+							pos.x += sd.x
+						else:
+							var rem := clear_off - nudge
+							if rem > 0.0 and rem <= 1.0 and clear_off <= max_nudge and not _box_blocked(pos.x, pos.y + sgn * rem, r) and not _box_blocked(pos.x + sd.x, pos.y + sgn * rem, r):
+								pos.y += sgn * rem
+								pos.x += sd.x
+		if sd.y != 0.0:
+			if not _box_blocked(pos.x, pos.y + sd.y, r):
+				pos.y += sd.y
+			elif can_nudge and absf(steer.x) < 0.35:
+				var sgn := 0.0
+				var clear_off := 0.0
+				for off in range(1, lim + 1):
+					var foff := float(off)
+					var p_ok := not _box_blocked(pos.x + foff, pos.y + sd.y, r) and not _box_blocked(pos.x + foff, pos.y, r)
+					var n_ok := not _box_blocked(pos.x - foff, pos.y + sd.y, r) and not _box_blocked(pos.x - foff, pos.y, r)
+					if p_ok and n_ok:
+						break
+					if p_ok:
+						sgn = 1.0
+						clear_off = foff
+						break
+					if n_ok:
+						sgn = -1.0
+						clear_off = foff
+						break
+				if sgn != 0.0:
+					var nudge := minf(absf(sd.y), clear_off)
+					if not _box_blocked(pos.x + sgn * nudge, pos.y, r):
+						pos.x += sgn * nudge
+						if not _box_blocked(pos.x, pos.y + sd.y, r):
+							pos.y += sd.y
+						else:
+							var rem := clear_off - nudge
+							if rem > 0.0 and rem <= 1.0 and clear_off <= max_nudge and not _box_blocked(pos.x + sgn * rem, pos.y, r) and not _box_blocked(pos.x + sgn * rem, pos.y + sd.y, r):
+								pos.x += sgn * rem
+								pos.y += sd.y
+	return pos
+
+
 func los(a: Vector2, b: Vector2) -> bool:
 	var d := b - a
 	var n := int(d.length() / 6.0) + 1
@@ -1015,31 +1112,86 @@ func _update_fog(dt: float) -> void:
 # --- Main loop ------------------------------------------------------------------
 
 func _process(dt: float) -> void:
-	_tick(dt)
+	step_frame(dt)
 	# The world picture follows the camera in the same frame, so the HUD's
 	# labels drawn over the world line up with it.
 	if view != null:
 		view.sync()
 
 
-func _tick(dt: float) -> void:
+## Steps one render frame: when fixed_step is on, advances simulation in fixed
+## 60 Hz ticks so movement, combat, and cooldowns match across 30, 60, and 144 fps,
+## then updates the camera once with the render delta.
+func step_frame(dt: float) -> void:
 	dt = minf(dt, 0.05)
 	if hud == null or W == 0:
 		return
-	if hud.blocking():
+	var blocking: bool = hud.blocking()
+	if blocking != _was_blocking:
+		_was_blocking = blocking
+		clear_buffers()
+		_clear_socd()
+		_sim_acc = 0.0
+		if blocking and Sfx.has_method("set_time_scale"):
+			Sfx.set_time_scale(1.0)
+	if blocking:
 		_update_camera(dt)
 		return
-	stop_debt = maxf(0.0, stop_debt - dt * STOP_DRAIN)
+	if not Feel.on("fixed_step"):
+		_sim_tick(dt)
+		var cpt0 := Time.get_ticks_usec()
+		if hitstop > 0.0:
+			_update_shake(dt)
+			cam.offset = shake_off + cam_punch
+		else:
+			_update_camera(dt)
+		_pt("camera", cpt0)
+		return
+	var step := 1.0 / Feel.SIM_HZ
+	_sim_acc = minf(_sim_acc + dt, step * float(Feel.SIM_MAX_STEPS_N))
+	var steps := 0
+	while _sim_acc >= step - 1e-6 and steps < Feel.SIM_MAX_STEPS_N:
+		_sim_acc = maxf(0.0, _sim_acc - step)
+		_sim_tick(step)
+		steps += 1
+		if hud.blocking():
+			_was_blocking = true
+			clear_buffers()
+			_clear_socd()
+			_sim_acc = 0.0
+			if Sfx.has_method("set_time_scale"):
+				Sfx.set_time_scale(1.0)
+			break
+	if steps == 0 and hitstop <= 0.0 and not shots.is_empty():
+		_check_fresh_shots()
+	var cpt := Time.get_ticks_usec()
 	if hitstop > 0.0:
-		hitstop -= dt
 		# The world holds still, but the shake runs on through the freeze: that
 		# is what makes the pause read as a blow landing and not a stall.
 		_update_shake(dt)
 		cam.offset = shake_off + cam_punch
+	else:
+		_update_camera(dt)
+	_pt("camera", cpt)
+
+
+func _tick(dt: float) -> void:
+	step_frame(dt)
+
+
+func _sim_tick(dt: float) -> void:
+	stop_debt = maxf(0.0, stop_debt - dt * STOP_DRAIN)
+	if hitstop > 0.0:
+		hitstop = maxf(0.0, hitstop - dt)
+		if Sfx.has_method("set_time_scale"):
+			Sfx.set_time_scale(0.3 if slow_t > 0.0 else 1.0)
 		return
-	if slow_t > 0.0:
-		slow_t -= dt
+	var slowed := slow_t > 0.0
+	if slowed:
+		slow_t = maxf(0.0, slow_t - dt)
 		dt *= 0.3
+	if Sfx.has_method("set_time_scale"):
+		Sfx.set_time_scale(0.3 if slowed else 1.0)
 	anim_t += dt
 	if not dead:
 		run_time += dt
@@ -1076,8 +1228,6 @@ func _tick(dt: float) -> void:
 	pt = _pt("props", pt)
 	_update_fog(dt)
 	pt = _pt("fog", pt)
-	_update_camera(dt)
-	pt = _pt("camera", pt)
 	_purge()
 	pt = _pt("purge", pt)
 	_update_events(dt)
@@ -1102,37 +1252,245 @@ func _pt(part: String, t0: int) -> int:
 
 
 func _unhandled_input(ev: InputEvent) -> void:
+	if ev is InputEventKey and not ev.echo and not ev.pressed:
+		socd_event(ev.physical_keycode, false)
 	if hud == null or hud.blocking() or dead or bot:
 		return
 	if pad == null and ev is InputEventMouseButton and ev.pressed:
 		if ev.button_index == MOUSE_BUTTON_LEFT:
-			atk_buf = 0.22
+			queue_action("atk")
 		elif ev.button_index == MOUSE_BUTTON_RIGHT:
-			bolt_buf = 0.22
+			queue_action("bolt")
 		elif ev.button_index == MOUSE_BUTTON_MIDDLE:
-			throw_flask()
+			queue_action("flask")
 	if ev is InputEventKey and ev.pressed and not ev.echo:
+		socd_event(ev.physical_keycode, true)
 		match ev.physical_keycode:
 			KEY_SPACE, KEY_SHIFT:
-				try_dash()
+				queue_action("dash")
 			KEY_E:
 				interact()
 			KEY_C:
 				toggle_snuff()
 			KEY_X:
-				throw_flask()
+				queue_action("flask")
 			KEY_Q:
-				cast_nova()
+				queue_action("nova")
 			KEY_R:
-				cast_spark()
+				queue_action("spark")
 			KEY_F:
-				cast_ward()
+				queue_action("ward")
 			KEY_ESCAPE, KEY_P:
 				hud.show_pause()
 
 
 func _key(k: int) -> bool:
 	return Input.is_physical_key_pressed(k)
+
+
+## Tracks movement key press and release order so opposite keys resolve to the
+## newest direction held instead of cancelling to zero.
+func socd_event(code: int, pressed: bool) -> void:
+	if SOCD_H.has(code):
+		_socd_h.erase(code)
+		if pressed:
+			_socd_h.append(code)
+			_socd_phys[code] = _key(code)
+		else:
+			_socd_phys.erase(code)
+	elif SOCD_V.has(code):
+		_socd_v.erase(code)
+		if pressed:
+			_socd_v.append(code)
+			_socd_phys[code] = _key(code)
+		else:
+			_socd_phys.erase(code)
+
+
+func _clear_socd() -> void:
+	_socd_h.clear()
+	_socd_v.clear()
+	_socd_phys.clear()
+
+
+## Reconciles tracked press order with physical key state so a lost focus or
+## modal never leaves a key stuck, while preserving synthetic events in tests.
+func _sync_socd() -> void:
+	for i in range(_socd_h.size() - 1, -1, -1):
+		var c: int = _socd_h[i]
+		if _socd_phys.get(c, false) and not _key(c):
+			_socd_h.remove_at(i)
+			_socd_phys.erase(c)
+	for i in range(_socd_v.size() - 1, -1, -1):
+		var c: int = _socd_v[i]
+		if _socd_phys.get(c, false) and not _key(c):
+			_socd_v.remove_at(i)
+			_socd_phys.erase(c)
+	for c in SOCD_H:
+		if _key(c) and not _socd_h.has(c):
+			_socd_h.append(c)
+			_socd_phys[c] = true
+	for c in SOCD_V:
+		if _key(c) and not _socd_v.has(c):
+			_socd_v.append(c)
+			_socd_phys[c] = true
+
+
+## Resolves keyboard directional intent: newest opposite key wins when
+## socd_newest is on, falling back to opposing-axis subtraction when off.
+func move_intent() -> Vector2:
+	_sync_socd()
+	if not Feel.on("socd_newest"):
+		var right := _key(KEY_D) or _key(KEY_RIGHT) or _socd_h.has(KEY_D) or _socd_h.has(KEY_RIGHT)
+		var left := _key(KEY_A) or _key(KEY_LEFT) or _socd_h.has(KEY_A) or _socd_h.has(KEY_LEFT)
+		var down := _key(KEY_S) or _key(KEY_DOWN) or _socd_v.has(KEY_S) or _socd_v.has(KEY_DOWN)
+		var up := _key(KEY_W) or _key(KEY_UP) or _socd_v.has(KEY_W) or _socd_v.has(KEY_UP)
+		return Vector2(float(right) - float(left), float(down) - float(up))
+	var mx := 0.0
+	if not _socd_h.is_empty():
+		var hc: int = _socd_h[_socd_h.size() - 1]
+		mx = 1.0 if (hc == KEY_D or hc == KEY_RIGHT) else -1.0
+	var my := 0.0
+	if not _socd_v.is_empty():
+		var vc: int = _socd_v[_socd_v.size() - 1]
+		my = 1.0 if (vc == KEY_S or vc == KEY_DOWN) else -1.0
+	return Vector2(mx, my)
+
+
+## Queues a combat action in the unified buffer (newest press replaces older),
+## or falls back to legacy handling when action_buffer is turned off.
+func queue_action(act: String) -> void:
+	if dead:
+		return
+	if not Feel.on("action_buffer"):
+		match act:
+			"atk":
+				atk_buf = 0.22
+			"bolt":
+				if oil < bolt_cost() and bolt_cd <= 0.0 and dash_t <= 0.0:
+					_refuse("bolt")
+				else:
+					bolt_buf = 0.22
+			"dash":
+				try_dash()
+			"flask":
+				throw_flask()
+			"nova":
+				cast_nova()
+			"spark":
+				cast_spark()
+			"ward":
+				cast_ward()
+		return
+	match act:
+		"atk":
+			buf_act = "atk"
+			buf_t = Feel.ACTION_BUFFER_MS / 1000.0
+			_buf_refused = false
+		"bolt":
+			if bolt_cd <= 0.0 and dash_t <= 0.0 and oil < bolt_cost():
+				_refuse("bolt")
+				return
+			buf_act = "bolt"
+			buf_t = Feel.ACTION_BUFFER_MS / 1000.0
+			_buf_refused = false
+		"dash":
+			var win := Feel.DASH_BUFFER_MS / 1000.0
+			buf_act = "dash"
+			buf_t = win
+			_buf_refused = false
+			if dash_stock <= 0 and dash_cd > win:
+				_refuse("dash")
+				_buf_refused = true
+		"flask":
+			if flask_cd <= 0.0 and dash_t <= 0.0 and oil < FLASK_COST:
+				throw_flask()
+				return
+			buf_act = "flask"
+			buf_t = Feel.ACTION_BUFFER_MS / 1000.0
+			_buf_refused = false
+			if oil < FLASK_COST:
+				_refuse("flask")
+				_buf_refused = true
+		"nova", "spark", "ward":
+			if not powers[act]:
+				return
+			var win := Feel.ACTION_BUFFER_MS / 1000.0
+			buf_act = act
+			buf_t = win
+			_buf_refused = false
+			if pcd[act] > win or oil < power_cost(act):
+				_refuse(act)
+				_buf_refused = true
+
+
+## Clears both the unified action buffer and the legacy per-action buffers.
+func clear_buffers() -> void:
+	buf_act = ""
+	buf_t = 0.0
+	_buf_refused = false
+	atk_buf = 0.0
+	bolt_buf = 0.0
+	dash_buf = 0.0
+
+
+## Tells the player why a pressed action did not fire, rate-limited so mashing
+## a key rattles once per beat rather than spamming sound and HUD shake.
+func _refuse(slot_id: String) -> void:
+	if not Feel.on("refuse_feedback") or dead:
+		return
+	if bot and not bot_manual:
+		return
+	if _refuse_cd > 0.0:
+		return
+	_refuse_cd = Feel.REFUSE_COOLDOWN_MS / 1000.0
+	refuse_hits += 1
+	Sfx.play("refuse", -8.0, 0.08)
+	if hud != null and hud.has_method("refuse"):
+		hud.refuse(slot_id)
+
+
+func _flash_scale() -> float:
+	if hud != null and hud.has_method("flash_scale"):
+		return hud.flash_scale()
+	return 1.0
+
+
+func _try_buffered_action() -> bool:
+	match buf_act:
+		"atk":
+			if atk_cd <= 0.0:
+				clear_buffers()
+				do_slash()
+				return true
+		"bolt":
+			if bolt_cd <= 0.0:
+				clear_buffers()
+				if oil >= bolt_cost():
+					do_bolt()
+				else:
+					_refuse("bolt")
+				return true
+		"flask":
+			if flask_cd <= 0.0:
+				clear_buffers()
+				throw_flask()
+				return true
+		"nova", "spark", "ward":
+			var act := buf_act
+			if not powers[act]:
+				clear_buffers()
+				return false
+			if pcd[act] <= 0.0:
+				clear_buffers()
+				if act == "nova":
+					cast_nova()
+				elif act == "spark":
+					cast_spark()
+				else:
+					cast_ward()
+				return true
+	return false
 
 
 func _update_player(dt: float) -> void:
@@ -1142,13 +1500,18 @@ func _update_player(dt: float) -> void:
 	bolt_buf -= dt
 	dash_buf -= dt
 	growl_cd -= dt
+	_refuse_cd = maxf(0.0, _refuse_cd - dt)
+	_turn_fx_cd = maxf(0.0, _turn_fx_cd - dt)
 	for k in pcd:
 		pcd[k] = maxf(0.0, pcd[k] - dt)
 	if dash_stock < stats["dash_n"]:
 		dash_cd -= dt
 		if dash_cd <= 0.0:
+			var was_zero := dash_stock == 0
 			dash_stock += 1
 			dash_cd = stats["dash_cd"] if dash_stock < stats["dash_n"] else 0.0
+			if was_zero and not dead and Feel.on("character_cues"):
+				fx.spark(ppos + Vector2(0.0, 1.0), Color(0.55, 0.92, 1.0, 0.85), 3, 24.0, 0.38, 1.5, -28.0)
 	invuln -= dt
 	riposte_t -= dt
 	flask_cd -= dt
@@ -1176,14 +1539,15 @@ func _update_player(dt: float) -> void:
 		want_atk = bot_atk
 		want_bolt = bot_bolt
 	else:
-		mv.x = float(_key(KEY_D) or _key(KEY_RIGHT)) - float(_key(KEY_A) or _key(KEY_LEFT))
-		mv.y = float(_key(KEY_S) or _key(KEY_DOWN)) - float(_key(KEY_W) or _key(KEY_UP))
+		mv = move_intent()
 		if pad != null:
 			mv += pad.move
 			if input_lock <= 0.0:
 				want_atk = pad.atk or atk_buf > 0.0
 				want_bolt = pad.bolt or bolt_buf > 0.0
-			_touch_aim(mv, want_atk, want_bolt)
+			var buf_atk: bool = buf_act == "atk" and buf_t > 0.0
+			var buf_bolt: bool = buf_act == "bolt" and buf_t > 0.0
+			_touch_aim(mv, want_atk or buf_atk, want_bolt or buf_bolt)
 		else:
 			var m := mouse_world() - pcenter()
 			if m.length() > 2.0:
@@ -1191,10 +1555,14 @@ func _update_player(dt: float) -> void:
 			if input_lock <= 0.0:
 				want_atk = Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) or atk_buf > 0.0
 				want_bolt = Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) or bolt_buf > 0.0
-		if dash_buf > 0.0 and dash_stock > 0 and dash_t <= 0.0:
-			try_dash()
 	mv = mv.limit_length(1.0)
 	last_mv = mv
+
+	if not dead and dash_stock > 0 and dash_t <= 0.0:
+		if Feel.on("action_buffer") and buf_act == "dash" and buf_t > 0.0:
+			try_dash()
+		elif dash_buf > 0.0:
+			try_dash()
 
 	if dash_t > 0.0:
 		dash_t -= dt
@@ -1209,18 +1577,63 @@ func _update_player(dt: float) -> void:
 					e.hurt(stats["sear"], dash_dir * 60.0, Color(1.0, 0.92, 0.65), "burn")
 					if stats["flashstep"] > 0.0 and not dash_refunded:
 						dash_refunded = true
+						var was_zero := dash_stock == 0
 						dash_stock = mini(stats["dash_n"], dash_stock + 1)
+						if was_zero and Feel.on("character_cues"):
+							fx.spark(ppos + Vector2(0.0, 1.0), Color(0.55, 0.92, 1.0, 0.85), 3, 24.0, 0.38, 1.5, -28.0)
 	else:
-		pvel = pvel.move_toward(mv * stats["speed"] * surf.player_drag(), 1900.0 * dt)
+		var spd: float = stats["speed"]
+		var target: Vector2 = mv * spd * surf.player_drag()
+		var reversing: bool = mv != Vector2.ZERO and pvel.length() > 1.0 and mv.dot(pvel) < 0.0
+		if reversing and pvel.length() > spd * 0.4 and _turn_fx_cd <= 0.0:
+			_turn_fx_cd = 0.22
+			if Feel.on("surface_feel") and surf.has_method("step_fx"):
+				surf.step_fx(ppos, pvel, true)
+		if Feel.on("move_shaping"):
+			var rate: float
+			if mv == Vector2.ZERO:
+				var dm: float = surf.player_decel_mult() if surf.has_method("player_decel_mult") else 1.0
+				rate = (spd / (Feel.DECEL_TIME_MS / 1000.0)) * dm
+			elif reversing:
+				var dm: float = surf.player_decel_mult() if surf.has_method("player_decel_mult") else 1.0
+				rate = (spd / (Feel.TURN_TIME_MS / 1000.0)) * dm
+			else:
+				var am: float = surf.player_accel_mult() if surf.has_method("player_accel_mult") else 1.0
+				rate = (spd / (Feel.ACCEL_TIME_MS / 1000.0)) * am
+			pvel = pvel.move_toward(target, rate * dt)
+		else:
+			pvel = pvel.move_toward(target, 1900.0 * dt)
 	pknock = pknock.move_toward(Vector2.ZERO, 620.0 * dt)
-	ppos = move_body(ppos, (pvel + pknock) * dt, 4.0)
+	var move_d := (pvel + pknock) * dt
+	if Feel.on("corner_nudge"):
+		var steer := dash_dir if dash_t > 0.0 else mv
+		var nudge := 0.0
+		if dash_t > 0.0:
+			nudge = Feel.CORNER_NUDGE_DASH_PX
+		elif steer.length_squared() > 0.01:
+			nudge = Feel.CORNER_NUDGE_PX
+		ppos = move_player_body(ppos, move_d, 4.0, steer, nudge)
+	else:
+		ppos = move_body(ppos, move_d, 4.0)
 	pnode.position = ppos
 
-	if not dead and dash_t <= 0.0:
-		if want_atk and atk_cd <= 0.0:
-			do_slash()
-		elif want_bolt and bolt_cd <= 0.0 and oil >= bolt_cost():
-			do_bolt()
+	if not dead and dash_t <= 0.0 and input_lock <= 0.0:
+		var fired := false
+		if Feel.on("action_buffer") and buf_act != "" and buf_t > 0.0:
+			fired = _try_buffered_action()
+		if not fired:
+			if want_atk and atk_cd <= 0.0:
+				do_slash()
+			elif want_bolt and bolt_cd <= 0.0 and oil >= bolt_cost():
+				do_bolt()
+	if buf_act != "":
+		buf_t -= dt
+		if buf_t <= 0.0:
+			if buf_act == "dash" and dash_stock <= 0 and not _buf_refused:
+				_refuse("dash")
+			buf_act = ""
+			buf_t = 0.0
+			_buf_refused = false
 
 	# Animation.
 	var moving := mv != Vector2.ZERO and dash_t <= 0.0
@@ -1229,6 +1642,8 @@ func _update_player(dt: float) -> void:
 		if step_t > 0.3:
 			step_t = 0.0
 			Sfx.play("step", -17.0, 0.2)
+			if Feel.on("surface_feel") and surf.has_method("step_fx"):
+				surf.step_fx(ppos, pvel, false)
 	atk_pose -= dt
 	var pframe := "player_idle%d" % (int(anim_t * 2.0) % 2)
 	if dash_t > 0.0:
@@ -1241,6 +1656,11 @@ func _update_player(dt: float) -> void:
 	sq_t += dt
 	var sq := squash_k(sq_t) * sq_amp
 	pspr.scale = Vector2(1.0 + sq, 1.0 - sq * 0.85)
+	if Feel.on("body_lean") and not dead:
+		var vx_k := clampf(pvel.x / maxf(stats["speed"], 1.0), -1.0, 1.0)
+		pspr.rotation = lerpf(pspr.rotation, vx_k * deg_to_rad(Feel.LEAN_MAX_DEG), 1.0 - exp(-dt * Feel.LEAN_RATE_K))
+	else:
+		pspr.rotation = 0.0
 	pspr.flip_h = aim.x < 0.0
 	pemi.texture = Art.tex[pframe + "_e"]
 	pemi.flip_h = pspr.flip_h
@@ -1253,14 +1673,24 @@ func _update_player(dt: float) -> void:
 	light_k = move_toward(light_k, 0.0 if dead else light_target, dt * (0.9 if dead else 0.5))
 	var flick := 0.95 + 0.04 * sin(anim_t * 11.0) + 0.03 * sin(anim_t * 23.7)
 	nova_flash = maxf(0.0, nova_flash - dt * 3.0)
+	if _flash_scale() <= 0.0:
+		nova_flash = 0.0
 	# The lamp burns on the oil in the flask: the emptier, the smaller the light.
 	var fuel := pow(clampf(oil / maxf(max_oil, 1.0), 0.0, 1.0), 0.7)
 	snuff_k = move_toward(snuff_k, 1.0 if snuffed else 0.0, dt * (5.0 if snuffed else 8.0))
 	plight.texture_scale = 1.85 * stats["light"] * (0.35 + 0.65 * light_k) * (1.0 + 0.5 * nova_flash) * lerpf(0.5, 1.0, fuel) \
 		* lerpf(1.0, 0.3, snuff_k)
 	plight.energy = (1.3 * flick * (0.25 + 0.75 * light_k)) * lerpf(1.0, 0.3, snuff_k) + 1.6 * nova_flash
-	pglow.modulate.a = 0.5 * flick * light_k * (1.0 - snuff_k)
-	staff_e.modulate.a = 1.0 - 0.85 * snuff_k
+	if Feel.on("character_cues") and not dead and combo == 2 and combo_t > 0.0:
+		var glint := 0.5 + 0.5 * sin(anim_t * 18.0)
+		pglow.modulate = Color(1.0, 0.7 + 0.22 * glint, 0.3 + 0.25 * glint,
+			minf(0.85, (0.5 + 0.22 * glint) * flick * light_k * (1.0 - snuff_k)))
+		pglow.scale = Vector2(0.44 + 0.08 * glint, 0.44 + 0.08 * glint)
+		staff_e.modulate = Color(1.0, 0.92 + 0.08 * glint, 0.78 + 0.22 * glint, 1.0 - 0.7 * snuff_k)
+	else:
+		pglow.modulate = Color(1.0, 0.7, 0.3, 0.5 * flick * light_k * (1.0 - snuff_k))
+		pglow.scale = Vector2(0.4, 0.4)
+		staff_e.modulate = Color(1.0, 1.0, 1.0, 1.0 - 0.85 * snuff_k)
 	_record_echo(pframe)
 	var reach: Vector2 = view.screen_size() * 0.5 / cam.zoom.x + Vector2(125, 125)
 	for l in lights:
@@ -1391,7 +1821,7 @@ func relight() -> void:
 func _flare() -> void:
 	flare_cd = 5.0
 	snuff_k = 0.0
-	nova_flash = 1.0
+	nova_flash = _flash_scale()
 	var o := pcenter()
 	var dazed := 0
 	for e in enemies:
@@ -1424,10 +1854,15 @@ func _flare() -> void:
 ## X or the middle button: the flask, lobbed at the cursor. It costs oil, and
 ## the pool it leaves burns at a touch of fire, under anyone.
 func throw_flask() -> void:
-	if dead or flask_cd > 0.0 or oil < FLASK_COST:
-		if oil < FLASK_COST and not dead and flask_cd <= 0.0:
-			flask_cd = 0.4
-			hud.float_text(ppos + Vector2(0, -26), "NO OIL", Color(0.8, 0.6, 0.4))
+	if dead:
+		return
+	if flask_cd > 0.0:
+		_refuse("flask")
+		return
+	if oil < FLASK_COST:
+		_refuse("flask")
+		flask_cd = 0.4
+		hud.float_text(ppos + Vector2(0, -26), "NO OIL", Color(0.8, 0.6, 0.4))
 		return
 	oil -= FLASK_COST
 	note_metric("oil_flask", FLASK_COST)
@@ -1762,9 +2197,24 @@ func try_dash() -> void:
 	if dead:
 		return
 	if dash_stock <= 0 or dash_t > 0.0:
-		dash_buf = 0.15
+		if bot and not bot_manual:
+			return
+		var win := Feel.DASH_BUFFER_MS / 1000.0
+		var refused := dash_stock <= 0 and dash_cd > win
+		if refused:
+			_refuse("dash")
+		if Feel.on("action_buffer"):
+			buf_act = "dash"
+			buf_t = win
+			_buf_refused = refused
+		else:
+			dash_buf = 0.15
 		return
 	dash_buf = 0.0
+	if buf_act == "dash":
+		buf_act = ""
+		buf_t = 0.0
+		_buf_refused = false
 	dash_dir = last_mv if last_mv != Vector2.ZERO else aim
 	dash_t = 0.16 * stats["dash_len"]
 	dash_stock -= 1
@@ -1823,7 +2273,10 @@ func do_slash() -> void:
 			var crit: bool = rng.randf() < stats["crit"] or sure or unseen
 			if crit:
 				e.hurt(dmg * 2.0, aim * 170.0, Color(1.0, 0.55, 0.15), "crit")
-				fx.spark(e.center(), Color(1.0, 0.8, 0.3), 10, 110.0, 0.35, 2.0)
+				if Feel.on("dir_particles") and fx.has_method("spark_dir"):
+					fx.spark_dir(e.center(), aim, 0.7, Color(1.0, 0.8, 0.3), 10, 125.0, 0.35, 2.0, 40.0)
+				else:
+					fx.spark(e.center(), Color(1.0, 0.8, 0.3), 10, 110.0, 0.35, 2.0)
 				crits += 1
 			else:
 				e.hurt(dmg * rng.randf_range(0.9, 1.1), aim * (150.0 if heavy else 95.0), Color(1.0, 0.92, 0.65),
@@ -1831,6 +2284,8 @@ func do_slash() -> void:
 			# Where the staff meets the foe: on its near side, toward Wren.
 			var at: Vector2 = e.center() - v.normalized() * e.hit_r * 0.6
 			fx.impact(at, aim.angle(), e.tint, 1.25 if heavy or crit else 0.8)
+			if Feel.on("dir_particles") and fx.has_method("spark_dir"):
+				fx.spark_dir(at, aim, 0.65 if heavy else 0.55, e.tint, 7 if heavy else 4, 115.0 if heavy else 85.0, 0.3, 1.8 if heavy else 1.4, 50.0)
 			if e.dead:
 				killed += 1
 			hit += 1
@@ -1891,6 +2346,8 @@ func do_bolt() -> void:
 	for i in n:
 		var a := aim.angle() + (i - (n - 1) * 0.5) * 0.2
 		add_shot(pcenter() + aim * 6.0, Vector2.from_angle(a) * 235.0, true, stats["bolt_dmg"], Color(1.0, 0.62, 0.2), stats["pierce"])
+	if Feel.on("muzzle_flash") and fx.has_method("muzzle"):
+		fx.muzzle(pcenter() + aim * 8.0, aim.angle(), Color(1.0, 0.75, 0.35), 1.0)
 	Sfx.play("bolt", -5.0)
 
 
@@ -1912,7 +2369,7 @@ func add_shot(pos: Vector2, vel: Vector2, friendly: bool, dmg, col: Color, pierc
 		node.add_child(l)
 	shots.append({"pos": pos, "vel": vel, "friendly": friendly, "dmg": dmg, "col": col, "pierce": pierce,
 		"life": life if life > 0.0 else (1.6 if friendly else 5.0), "node": node, "hit": [],
-		"r": 4.0 + (size - 0.38) * 22.0})
+		"r": 4.0 + (size - 0.38) * 22.0, "fresh": true})
 
 
 ## src is the foe (or, for a hex, the kind of foe) that dealt the blow.
@@ -1984,6 +2441,8 @@ func hurt_player(amount: int, from: Vector2, kb: float = 170.0, src = null) -> b
 	if hp <= 0:
 		hp = 0
 		dead = true
+		clear_buffers()
+		_clear_socd()
 		snuffed = false
 		death_t = 1.6
 		Sfx.play("death", 0.0, 0.0)
@@ -2149,6 +2608,8 @@ func _listen_hollow() -> void:
 			draught_t = 3.5
 			var wc := tile_center(sc["w"])
 			Sfx.play("thud", -24.0, 0.3)
+			if hud != null and hud.has_method("caption_sfx"):
+				hud.caption_sfx("Draught in the wall", wc)
 			fx.spark(wc + Vector2(0, -12), Color(0.62, 0.57, 0.5, 0.8), 4, 10.0, 0.9, 1.5, 70.0)
 			teach("hollow")
 
@@ -2477,10 +2938,57 @@ func drop(type: String, pos: Vector2, n: int = 1) -> void:
 			"vel": Vector2.from_angle(rng.randf() * TAU) * rng.randf_range(25.0, 95.0)})
 
 
+## Checks a friendly bolt against enemies at pos, returning true if it is spent.
+func _hit_friendly_shot(s: Dictionary, pos: Vector2) -> bool:
+	for e in enemies:
+		if e.dead or s["hit"].has(e):
+			continue
+		if (e.center() - pos).length() < e.hit_r + s["r"]:
+			e.hurt(s["dmg"], s["vel"].normalized() * 90.0, Color(1.0, 0.92, 0.65), "hit_bolt")
+			fx.impact(pos, s["vel"].angle(), s["col"], 0.6)
+			if Feel.on("dir_particles") and fx.has_method("spark_dir"):
+				fx.spark_dir(pos, s["vel"].normalized(), 0.6, s["col"], 6, 95.0, 0.3, 1.5, 35.0)
+			if stats["starfall"] > 0.0 and not s.get("split", false):
+				for sgn in [-1.0, 1.0]:
+					add_shot(pos, s["vel"].rotated(0.65 * sgn) * 0.85, true, s["dmg"] * 0.5, s["col"], 0, 0.28, 0.6)
+					shots[shots.size() - 1]["split"] = true
+					shots[shots.size() - 1]["hit"] = [e]
+			if stats["burn"] > 0.0 and not e.dead:
+				e.burn_t = 3.0
+				e.burn_dps = stats["burn"]
+			s["hit"].append(e)
+			if s["pierce"] <= 0:
+				return true
+			s["pierce"] -= 1
+	return false
+
+
+## Resolves point-blank overlaps for newly spawned friendly bolts on high-refresh
+## frames between 60 Hz simulation ticks, without advancing position or lifetime.
+func _check_fresh_shots() -> void:
+	var i := shots.size() - 1
+	while i >= 0:
+		var s: Dictionary = shots[i]
+		if not s.get("fresh", false):
+			i -= 1
+			continue
+		s["fresh"] = false
+		if not s["friendly"] or s.get("split", false):
+			i -= 1
+			continue
+		var pos: Vector2 = s["pos"]
+		if _hit_friendly_shot(s, pos):
+			fx.spark(pos, s["col"], 7, 55.0, 0.3, 1.5)
+			s["node"].queue_free()
+			shots.remove_at(i)
+		i -= 1
+
+
 func _update_shots(dt: float) -> void:
 	var i := shots.size() - 1
 	while i >= 0:
 		var s: Dictionary = shots[i]
+		s["fresh"] = false
 		s["pos"] += s["vel"] * dt
 		s["life"] -= dt
 		var pos: Vector2 = s["pos"]
@@ -2491,25 +2999,8 @@ func _update_shots(dt: float) -> void:
 			# Ember fire: a bolt that crosses oil or web sets it alight.
 			surf.ignite_at(pos, 3.0)
 		if not gone and s["friendly"]:
-			for e in enemies:
-				if e.dead or s["hit"].has(e):
-					continue
-				if (e.center() - pos).length() < e.hit_r + s["r"]:
-					e.hurt(s["dmg"], s["vel"].normalized() * 90.0, Color(1.0, 0.92, 0.65), "hit_bolt")
-					fx.impact(pos, s["vel"].angle(), s["col"], 0.6)
-					if stats["starfall"] > 0.0 and not s.get("split", false):
-						for sgn in [-1.0, 1.0]:
-							add_shot(pos, s["vel"].rotated(0.65 * sgn) * 0.85, true, s["dmg"] * 0.5, s["col"], 0, 0.28, 0.6)
-							shots[shots.size() - 1]["split"] = true
-							shots[shots.size() - 1]["hit"] = [e]
-					if stats["burn"] > 0.0 and not e.dead:
-						e.burn_t = 3.0
-						e.burn_dps = stats["burn"]
-					s["hit"].append(e)
-					if s["pierce"] <= 0:
-						gone = true
-						break
-					s["pierce"] -= 1
+			if _hit_friendly_shot(s, pos):
+				gone = true
 			for p in props:
 				if p["type"] == "urn" and not p["done"] and (p["pos"] - pos).length() < 8.0:
 					_break_urn(p)
@@ -2556,7 +3047,10 @@ func _update_pickups(dt: float) -> void:
 			match type:
 				"cinder":
 					add_xp(1)
-					Sfx.play("cinder", -9.0, 0.15)
+					if Sfx.has_method("play_streak"):
+						Sfx.play_streak("cinder", -9.0)
+					else:
+						Sfx.play("cinder", -9.0, 0.15)
 				"heart":
 					hp = mini(max_hp, hp + 2)
 					Sfx.play("heart")
@@ -3298,12 +3792,17 @@ func power_cost(id: String) -> float:
 
 
 func _power_ready(id: String) -> bool:
-	if dead or not powers[id] or pcd[id] > 0.0:
+	if dead or not powers[id]:
+		return false
+	if pcd[id] > 0.0:
+		_refuse(id)
 		return false
 	var cost: float = power_cost(id)
 	if oil < cost:
+		_refuse(id)
 		hud.float_text(ppos + Vector2(0, -20), "no oil", Color(1.0, 0.5, 0.3))
-		Sfx.play("ui", 0.0)
+		if not Feel.on("refuse_feedback"):
+			Sfx.play("ui", 0.0)
 		pcd[id] = 0.3
 		return false
 	oil -= cost
@@ -3344,14 +3843,17 @@ func _nova_burst(radius: float, dmg: float) -> void:
 	add_shake(7.0)
 	kick(-0.08)
 	freeze(0.06)
-	nova_flash = 1.0
+	nova_flash = _flash_scale()
 	Sfx.play("fire", 2.0)
 	Sfx.play("boom", -6.0)
 
 
 ## R: lightning that picks a target near where you are aiming, then chains.
 func cast_spark() -> void:
-	if not powers["spark"] or pcd["spark"] > 0.0 or dead:
+	if not powers["spark"] or dead:
+		return
+	if pcd["spark"] > 0.0:
+		_refuse("spark")
 		return
 	var o := pcenter()
 	var focus := o + aim * 70.0
@@ -3365,6 +3867,7 @@ func cast_spark() -> void:
 			bd = d
 			first = e
 	if first == null:
+		_refuse("spark")
 		return
 	if not _power_ready("spark"):
 		return
@@ -3396,7 +3899,7 @@ func cast_spark() -> void:
 			break
 		cur = nxt
 	add_shake(4.0)
-	nova_flash = maxf(nova_flash, 0.5)
+	nova_flash = maxf(nova_flash, 0.5 * _flash_scale())
 	Sfx.play("zap", 0.0)
 	Sfx.play("thunder")
 
