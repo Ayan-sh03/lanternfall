@@ -6,7 +6,9 @@ extends Node2D
 ## oil trips anything that charges across it.
 
 const Art = preload("res://scripts/art.gd")
+const Feel = preload("res://scripts/feel.gd")
 const TS := 16
+const UNDER_RANK := {"": 0, "water": 1, "web": 2, "oil": 3, "fire": 4}
 
 const OIL_COL := Color(0.1, 0.065, 0.025, 0.8)
 const SHEEN_COL := Color(0.55, 0.42, 0.2, 0.35)
@@ -229,9 +231,8 @@ func burning_at(p: Vector2, pad: float = 0.0) -> bool:
 ## oil, oil over web, web over water.
 func under(p: Vector2) -> String:
 	var best := ""
-	var rank := {"": 0, "water": 1, "web": 2, "oil": 3, "fire": 4}
 	for s in list:
-		if (s["p"] - p).length() < s["r"] and rank[s["k"]] > rank[best]:
+		if (s["p"] - p).length() < s["r"] and UNDER_RANK[s["k"]] > UNDER_RANK[best]:
 			best = s["k"]
 	return best
 
@@ -336,6 +337,52 @@ func player_drag() -> float:
 		"oil":
 			return 0.85
 	return 1.0
+
+
+## How briskly Wren gets up to speed on the ground beneath her.
+func player_accel_mult() -> float:
+	if not Feel.on("surface_feel"):
+		return 1.0
+	match under(g.ppos):
+		"oil":
+			return Feel.SURFACE_OIL_ACCEL_K
+		"web":
+			return Feel.SURFACE_WEB_ACCEL_K
+		"water":
+			return Feel.SURFACE_WATER_ACCEL_K
+	return 1.0
+
+
+## How quickly Wren can stop on the ground beneath her (oil slides, web clings).
+func player_decel_mult() -> float:
+	if not Feel.on("surface_feel"):
+		return 1.0
+	match under(g.ppos):
+		"oil":
+			return Feel.SURFACE_OIL_DECEL_K
+		"web":
+			return Feel.SURFACE_WEB_DECEL_K
+		"water":
+			return Feel.SURFACE_WATER_DECEL_K
+	return 1.0
+
+
+## Restrained footstep particles and sound cues for what lies underfoot.
+func step_fx(pos: Vector2, vel: Vector2, is_turn: bool = false) -> void:
+	if not Feel.on("surface_feel") or g == null or g.fx == null:
+		return
+	var back := -vel.normalized() if vel.length_squared() > 1.0 else Vector2.UP
+	match under(pos):
+		"water":
+			g.fx.spark_dir(pos + Vector2(0.0, 1.0), (back + Vector2(0.0, -0.6)).normalized(), 1.1, Color(0.55, 0.72, 0.88, 0.55), 3, 28.0, 0.24, 1.3, 95.0)
+			Sfx.play("pop", -22.0, 0.3)
+		"oil":
+			g.fx.spark_dir(pos + Vector2(0.0, 1.0), (back + Vector2(0.0, -0.45)).normalized(), 1.0, Color(0.55, 0.38, 0.14, 0.5), 2 + (randi() % 2), 22.0, 0.22, 1.2, 110.0)
+		"web":
+			g.fx.spark_dir(pos, (back + Vector2(0.0, -0.3)).normalized(), 1.2, Color(0.75, 0.76, 0.82, 0.4), 2, 16.0, 0.35, 1.1, -8.0)
+		"":
+			if is_turn and vel.length_squared() > 1.0:
+				g.fx.spark_dir(pos + Vector2(0.0, 1.5), -vel.normalized(), 0.55, Color(0.52, 0.48, 0.44, 0.38), 2 + (randi() % 2), 24.0, 0.26, 1.2, -10.0)
 
 
 func _fly(dt: float) -> void:

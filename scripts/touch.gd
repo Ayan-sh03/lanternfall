@@ -6,6 +6,7 @@ extends Control
 
 const Art = preload("res://scripts/art.gd")
 const Story = preload("res://scripts/story.gd")
+const Feel = preload("res://scripts/feel.gd")
 
 const STICK_R := 74.0
 const C_STONE := Color(0.05, 0.04, 0.07, 0.6)
@@ -32,6 +33,7 @@ var held := {}
 var held_at := {}
 var btns: Array = []
 var glow := {}
+var refuse_timers := {}
 
 
 func _ready() -> void:
@@ -48,10 +50,18 @@ func reset() -> void:
 	stick_id = -1
 	held.clear()
 	held_at.clear()
+	refuse_timers.clear()
 	move = Vector2.ZERO
 	atk = false
 	bolt = false
 	aiming = false
+
+
+## Jolts a rune-stone sideways when Wren tries a power she cannot spend right now.
+func refuse(slot_id: String) -> void:
+	if not Feel.on("refuse_feedback"):
+		return
+	refuse_timers[slot_id] = Feel.REFUSE_SHAKE_MS / 1000.0
 
 
 ## The stones are laid out from the bottom-right corner on an arc around STRIKE,
@@ -127,21 +137,42 @@ func _press(idx: int, p: Vector2) -> void:
 		"strike":
 			atk = true
 			aiming = false
-			game.atk_buf = 0.22
+			if game.has_method("queue_action"):
+				game.queue_action("atk")
+			else:
+				game.atk_buf = 0.22
 		"bolt":
 			bolt = true
 			aiming = false
-			game.bolt_buf = 0.22
+			if game.has_method("queue_action"):
+				game.queue_action("bolt")
+			else:
+				game.bolt_buf = 0.22
 		"dash":
-			game.try_dash()
+			if game.has_method("queue_action"):
+				game.queue_action("dash")
+			else:
+				game.try_dash()
 		"nova":
-			game.cast_nova()
+			if game.has_method("queue_action"):
+				game.queue_action("nova")
+			else:
+				game.cast_nova()
 		"spark":
-			game.cast_spark()
+			if game.has_method("queue_action"):
+				game.queue_action("spark")
+			else:
+				game.cast_spark()
 		"ward":
-			game.cast_ward()
+			if game.has_method("queue_action"):
+				game.queue_action("ward")
+			else:
+				game.cast_ward()
 		"flask":
-			game.throw_flask()
+			if game.has_method("queue_action"):
+				game.queue_action("flask")
+			else:
+				game.throw_flask()
 		"snuff":
 			game.toggle_snuff()
 		"use":
@@ -172,8 +203,16 @@ func _release(idx: int) -> void:
 func _update_stick() -> void:
 	var d := stick_p - stick_o
 	var k := d.length() / STICK_R
-	# A small dead zone, then full speed well before the rim: quick to answer.
-	move = d.normalized() * clampf((k - 0.16) / 0.5, 0.0, 1.0) if k > 0.16 else Vector2.ZERO
+	if Feel.on("stick_curve"):
+		var dz := Feel.STICK_DEADZONE_K
+		if k <= dz:
+			move = Vector2.ZERO
+			return
+		var norm := clampf((k - dz) / (1.0 - dz), 0.0, 1.0)
+		move = d.normalized() * pow(norm, Feel.STICK_CURVE_POW)
+	else:
+		# A small dead zone, then full speed well before the rim: quick to answer.
+		move = d.normalized() * clampf((k - 0.16) / 0.5, 0.0, 1.0) if k > 0.16 else Vector2.ZERO
 
 
 func _process(dt: float) -> void:
@@ -184,6 +223,13 @@ func _process(dt: float) -> void:
 			reset()
 	for id in glow:
 		glow[id] = maxf(0.0, glow[id] - dt * 5.0)
+	if not refuse_timers.is_empty():
+		for id in refuse_timers.keys():
+			var nt: float = refuse_timers[id] - dt
+			if nt <= 0.0:
+				refuse_timers.erase(id)
+			else:
+				refuse_timers[id] = nt
 	queue_redraw()
 
 
@@ -239,6 +285,11 @@ func _draw() -> void:
 		var id: String = b["id"]
 		var c: Vector2 = b["c"]
 		var r: float = b["r"]
+		var ref_t: float = refuse_timers.get(id, 0.0)
+		var ref_k := 0.0
+		if ref_t > 0.0:
+			ref_k = clampf(ref_t / (Feel.REFUSE_SHAKE_MS / 1000.0), 0.0, 1.0)
+			c.x += sin(ref_k * TAU * 2.5) * ref_k * Feel.REFUSE_SHAKE_PX
 		var cdk := 0.0
 		var can_pay := true
 		match id:
@@ -280,6 +331,8 @@ func _draw() -> void:
 			edge = Color(ember.r, ember.g, ember.b, 0.75 + 0.25 * sin(hud.t * 6.0))
 		elif ready and id != "pause":
 			edge = Color(ember.r, ember.g, ember.b, 1.0 if down else 0.8)
+		if ref_k > 0.0:
+			edge = edge.lerp(Color(0.85, 0.28, 0.25, 0.95), ref_k)
 		_outline(_stone(c, r), edge, 3.0 if down else 2.0)
 		if id == "dash" and game.stats["dash_n"] > 1:
 			for k in game.stats["dash_n"]:

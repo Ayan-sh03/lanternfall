@@ -2,6 +2,7 @@ extends Node2D
 ## Glowing particles, sword arcs and warning rings, all drawn additively.
 
 const Art = preload("res://scripts/art.gd")
+const Feel = preload("res://scripts/feel.gd")
 
 var parts: Array = []
 var slashes: Array = []
@@ -9,6 +10,7 @@ var rings: Array = []
 var bolts: Array = []
 var wards: Array = []
 var impacts: Array = []
+var muzzles: Array = []
 var t := 0.0
 
 
@@ -22,6 +24,7 @@ func clear() -> void:
 	rings.clear()
 	bolts.clear()
 	impacts.clear()
+	muzzles.clear()
 
 
 func spark(pos: Vector2, col: Color, n: int = 6, spd: float = 60.0, life: float = 0.4, size: float = 1.5, grav: float = 0.0) -> void:
@@ -30,6 +33,21 @@ func spark(pos: Vector2, col: Color, n: int = 6, spd: float = 60.0, life: float 
 			return
 		var l := life * randf_range(0.6, 1.0)
 		parts.append({"p": pos, "o": pos, "v": Vector2.from_angle(randf() * TAU) * spd * randf_range(0.3, 1.0),
+			"l": l, "m": l, "s": size, "c": col, "g": grav})
+
+
+## Sparks thrown along a directional cone instead of evenly in every direction.
+func spark_dir(pos: Vector2, dir: Vector2, spread: float, col: Color, n: int = 6, spd: float = 80.0, life: float = 0.35, size: float = 1.6, grav: float = 0.0) -> void:
+	if not Feel.on("dir_particles") or dir.length_squared() < 0.0001:
+		spark(pos, col, n, spd, life, size, grav)
+		return
+	var base_a := dir.angle()
+	for i in n:
+		if parts.size() > 600:
+			return
+		var l := life * randf_range(0.6, 1.0)
+		var a := base_a + randf_range(-spread, spread)
+		parts.append({"p": pos, "o": pos, "v": Vector2.from_angle(a) * spd * randf_range(0.45, 1.05),
 			"l": l, "m": l, "s": size, "c": col, "g": grav})
 
 
@@ -53,6 +71,15 @@ func impact(pos: Vector2, ang: float, col: Color, size: float = 1.0) -> void:
 	if impacts.size() > 24:
 		impacts.pop_front()
 	impacts.append({"p": pos, "g": ang, "c": col, "s": size, "t": 0.0, "d": 0.11 + 0.03 * size, "k": randi()})
+
+
+## Crisp directional flare at the mouth of a cast or bolt, lasting a couple of frames.
+func muzzle(pos: Vector2, ang: float, col: Color, size: float = 1.0) -> void:
+	if not Feel.on("muzzle_flash"):
+		return
+	if muzzles.size() > 24:
+		muzzles.pop_front()
+	muzzles.append({"p": pos, "g": ang, "c": col, "s": size, "t": 0.0, "d": Feel.MUZZLE_FLASH_MS / 1000.0})
 
 
 ## The spikes of an impact burst, as (angle, length, width) triples.
@@ -114,6 +141,12 @@ func _process(dt: float) -> void:
 		impacts[i]["t"] += dt
 		if impacts[i]["t"] >= impacts[i]["d"]:
 			impacts.remove_at(i)
+		i -= 1
+	i = muzzles.size() - 1
+	while i >= 0:
+		muzzles[i]["t"] += dt
+		if muzzles[i]["t"] >= muzzles[i]["d"]:
+			muzzles.remove_at(i)
 		i -= 1
 	i = rings.size() - 1
 	while i >= 0:
@@ -194,6 +227,26 @@ func _draw() -> void:
 			draw_primitive(PackedVector2Array([tip, o + side, o - side]), cols, PackedVector2Array())
 			draw_primitive(PackedVector2Array([o - d * 2.0, o + side, o - side]), cols, PackedVector2Array())
 		draw_circle(o, 4.0 * im["s"] * k, Color(1, 1, 1, k))
+
+	for mz in muzzles:
+		var k: float = clampf(1.0 - mz["t"] / mz["d"], 0.0, 1.0)
+		var o: Vector2 = mz["p"]
+		var d := Vector2.from_angle(mz["g"])
+		var side := d.orthogonal()
+		var sz: float = mz["s"]
+		var c: Color = mz["c"]
+		var col := Color(1.0, 0.98, 0.9, k).lerp(Color(c.r, c.g, c.b, k), clampf(1.0 - k * 1.4, 0.0, 1.0))
+		var cols := PackedColorArray([col, col, col])
+		var tip := o + d * (9.5 * sz * (0.65 + 0.35 * k))
+		var wing := side * (2.6 * sz * k)
+		draw_primitive(PackedVector2Array([tip, o + wing, o - wing]), cols, PackedVector2Array())
+		draw_primitive(PackedVector2Array([o - d * (2.2 * sz), o + wing, o - wing]), cols, PackedVector2Array())
+		for sgn in [-1.0, 1.0]:
+			var sd := Vector2.from_angle(mz["g"] + sgn * 0.72)
+			var sw := sd.orthogonal() * (1.1 * sz * k)
+			draw_primitive(PackedVector2Array([o + sd * (5.2 * sz * k), o + sw, o - sw]), cols, PackedVector2Array())
+		draw_circle(o + d * (1.0 * sz), 3.8 * sz * k, Color(c.r, c.g, c.b, 0.5 * k))
+		draw_circle(o + d * (1.2 * sz), 2.2 * sz * k, Color(1.0, 0.98, 0.92, 0.95 * k))
 
 	for r in rings:
 		var k: float = r["t"] / r["d"]

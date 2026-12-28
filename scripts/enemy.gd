@@ -2,6 +2,7 @@ extends Node2D
 ## Everything hostile, including the Warden. Each kind is a small state machine.
 
 const Art = preload("res://scripts/art.gd")
+const Feel = preload("res://scripts/feel.gd")
 
 var g
 var kind := ""
@@ -77,6 +78,10 @@ var step_t := 0.0
 ## Seconds left of the rush a foe makes when it wakes on Wren in poor light.
 var rush_t := 0.0
 const RUSH := 1.35
+## Seconds spent continuously inside the visible frame before opening fire or charging.
+var on_screen_t := 0.0
+## Ranged volleys fired so far; a fresh cantor's opening shot goes visibly wide.
+var shots_fired := 0
 
 static var trophy_tex: ImageTexture
 
@@ -332,6 +337,10 @@ func tick(dt: float) -> void:
 	flash = maxf(0.0, flash - dt * 6.0)
 	touch_cd -= dt
 	visible = g.vis_at(position)
+	if visible and g.view != null and Rect2(Vector2(12, 12), g.view.screen_size() - Vector2(24, 24)).has_point(g.screen_pos(position)):
+		on_screen_t += dt
+	else:
+		on_screen_t = 0.0
 	var to_p: Vector2 = g.ppos - position
 	var dist := to_p.length()
 	# A snuffed lamp hides Wren from all but the shades and Maren.
@@ -339,7 +348,7 @@ func tick(dt: float) -> void:
 	if not awake:
 		if state != "dormant" and dist < (34.0 if hide else 125.0) and (visible or hide) and g.los(position, g.ppos):
 			wake()
-		_animate()
+		_animate(dt)
 		return
 	think -= dt
 	if think <= 0.0:
@@ -379,7 +388,7 @@ func tick(dt: float) -> void:
 		position = g.move_body(position, knock * dt, radius)
 		if g.rng.randf() < dt * 20.0:
 			g.fx.spark(center(), Color(0.6, 0.85, 1.0), 1, 30.0, 0.25, 1.5)
-		_animate()
+		_animate(dt)
 		return
 	match kind:
 		"husk", "gloam":
@@ -410,13 +419,14 @@ func tick(dt: float) -> void:
 	position = g.move_body(position, step, radius)
 	blocked = vel.length() > 60.0 and (position - before).length() < step.length() * 0.4
 	_separate(dt)
-	_animate()
+	_animate(dt)
 	# In the dark Wren cannot see them, but she can hear them coming.
 	if hide and not visible and vel.length() > 5.0 and dist < 150.0:
 		step_t -= dt
 		if step_t <= 0.0:
 			step_t = 0.26 if kind == "moth" else 0.42
 			Sfx.play("step", -6.0 - dist / 150.0 * 14.0, 0.3)
+			_caption("Steps in the dark")
 
 
 func _seek() -> Vector2:
@@ -444,6 +454,32 @@ func _shoot(d: Vector2, spd: float) -> void:
 	g.shots[g.shots.size() - 1]["nem"] = nemesis
 
 
+## True when another melee swing or ranged cast is allowed right now, so a
+## pack takes turns instead of swinging in one unreadable heap.
+func _can_take_token(ranged: bool) -> bool:
+	if not Feel.on("attack_tokens") or kind == "warden":
+		return true
+	var limit: int = Feel.RANGED_TOKENS_N if ranged else Feel.MELEE_TOKENS_N
+	if g.hp <= 2:
+		limit = maxi(1, limit - Feel.LOW_HP_TOKEN_REDUCE_N)
+	var used := 0
+	for o in g.enemies:
+		if o == self or o.dead or not o.awake or o.kind == "warden":
+			continue
+		if ranged:
+			if o.state == "cast":
+				used += 1
+		else:
+			if o.state == "wind" or o.state == "lunge" or o.state == "charge":
+				used += 1
+	return used < limit
+
+
+func _caption(text: String) -> void:
+	if g.hud != null and g.hud.has_method("caption_sfx"):
+		g.hud.caption_sfx(text, position)
+
+
 func _separate(dt: float) -> void:
 	for o in g.enemies:
 		if o == self or o.dead or not o.awake:
@@ -455,7 +491,7 @@ func _separate(dt: float) -> void:
 			position = g.move_body(position, d.normalized() * 34.0 * dt / weight, radius)
 
 
-func _animate() -> void:
+func _animate(dt: float) -> void:
 	var fid: String
 	if prefix != "":
 		fid = _frame_id()
@@ -472,7 +508,7 @@ func _animate() -> void:
 	spr.position.x = sin(anim * 70.0) * 0.8 if tele else 0.0
 	if base_scale == Vector2.ZERO:
 		base_scale = spr.scale
-	sq_t += get_process_delta_time()
+	sq_t += dt
 	var sq: float = g.squash_k(sq_t) * sq_amp
 	# Winding up, a foe draws itself tall: the tell before the blow.
 	if tele:
@@ -531,9 +567,16 @@ func _ai_husk(dt: float, to_p: Vector2, dist: float) -> void:
 		"chase":
 			vel = _seek() * speed
 			if dist < 25.0 and has_los:
-				state = "wind"
-				st = 0.4
-				dir = to_p.normalized()
+				if _can_take_token(false):
+					state = "wind"
+					st = 0.4
+					dir = to_p.normalized()
+					Sfx.play("growl", -14.0, 0.25)
+				else:
+					# Circle Wren at sword's length while another foe takes its swing.
+					var n := to_p / maxf(dist, 0.01)
+					var back := -n * 0.35 if dist < 19.0 else Vector2.ZERO
+					vel = (n.orthogonal() * strafe * 0.8 + back) * speed
 		"wind":
 			st -= dt
 			if st <= 0.0:
@@ -583,17 +626,24 @@ func _ai_cantor(dt: float, to_p: Vector2, dist: float) -> void:
 				else:
 					vel = n.orthogonal() * speed * 0.6 * strafe
 				if cd <= 0.0 and dist < 200.0:
-					state = "cast"
-					st = 0.55
-					Sfx.play("telegraph", -10.0)
-					Sfx.play("chant", -8.0, 0.1)
-					g.fx.ring(center(), 16.0, 3.0, 0.55, Color(1.0, 0.3, 0.75, 0.8))
+					var grace_ok := not Feel.on("offscreen_grace") or on_screen_t >= Feel.OFFSCREEN_GRACE_MS / 1000.0
+					if grace_ok and _can_take_token(true):
+						state = "cast"
+						st = 0.55
+						Sfx.play("telegraph", -10.0)
+						Sfx.play("chant", -8.0, 0.1)
+						_caption("Choir Cantor chants")
+						g.fx.ring(center(), 16.0, 3.0, 0.55, Color(1.0, 0.3, 0.75, 0.8))
 			else:
 				vel = _seek() * speed
 		"cast":
 			st -= dt
 			if st <= 0.0:
 				var d := to_p.normalized()
+				if Feel.on("first_shot_miss") and shots_fired == 0:
+					# Opening hex passes visibly wide so Wren has a fair read on the caster.
+					d = d.rotated(deg_to_rad(Feel.FIRST_SHOT_MISS_DEG) * strafe)
+				shots_fired += 1
 				_shoot(d, 92.0)
 				if g.depth >= 4:
 					_shoot(d.rotated(0.32), 92.0)
@@ -611,10 +661,19 @@ func _ai_brute(dt: float, to_p: Vector2, dist: float) -> void:
 			vel = _seek() * speed
 			_touch(dist, 13.0)
 			if has_los and dist < 125.0 and cd <= 0.0:
-				state = "wind"
-				st = 0.7
-				dir = to_p.normalized()
-				Sfx.play("brute_roar", -4.0, 0.1)
+				var grace_ok := not Feel.on("offscreen_grace") or on_screen_t >= Feel.OFFSCREEN_GRACE_MS / 1000.0
+				if grace_ok:
+					if _can_take_token(false):
+						state = "wind"
+						st = 0.7
+						dir = to_p.normalized()
+						Sfx.play("brute_roar", -4.0, 0.1)
+						_caption("Bellringer tolls")
+					else:
+						# Pace around Wren instead of crowding in while another foe swings.
+						var n := to_p / maxf(dist, 0.01)
+						var back := -n * 0.3 if dist < 44.0 else Vector2.ZERO
+						vel = (n.orthogonal() * strafe * 0.85 + back) * speed
 		"wind":
 			st -= dt
 			dir = dir.lerp(to_p.normalized(), dt * 3.0).normalized()
@@ -674,6 +733,7 @@ func _ai_wisp(dt: float, dist: float) -> void:
 				state = "fuse"
 				st = 0.75
 				Sfx.play("wisp_fuse", -6.0, 0.05)
+				_caption("Cinder Skull hisses")
 				g.fx.ring(position, 34.0, 34.0, 0.75, Color(1.0, 0.3, 0.05, 0.3), true)
 		"fuse":
 			st -= dt
